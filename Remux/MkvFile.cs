@@ -42,12 +42,28 @@ internal readonly record struct MkvFrame(ulong Track, long Timestamp, bool Key, 
     public ReadOnlySpan<byte> Data => Buffer.AsSpan(Offset, Length);
 }
 
+/// <summary>What the remuxer reads: a Matroska file, or an MP4 file presented the same way (Mp4File).</summary>
+internal interface IRemuxSource : IDisposable
+{
+    string Container { get; }                     // "MKV" / "MP4"
+    ulong TimestampScale { get; }                 // ns per timestamp unit
+    double Duration { get; }                      // in timestamp units
+    List<MkvTrack> Tracks { get; }
+    /// <summary>Consecutive pieces of the file, each with its frames' earliest timestamp.</summary>
+    List<MkvCluster> Clusters { get; }
+    /// <summary>Video key frames: (time in units, offset of the cluster that starts with one).</summary>
+    List<(long Time, long ClusterOffset)> Cues { get; }
+    /// <summary>A cluster's frames; each track's in decode order.</summary>
+    List<MkvFrame> ReadFrames(int clusterIndex);
+}
+
 /// <summary>
 /// Reads the structure of a Matroska file without reading its media data: header, tracks, cues and the position
 /// and timestamp of every cluster (one small read per cluster). Cluster contents are read on demand.
 /// </summary>
-internal sealed class MkvFile : IDisposable
+internal sealed class MkvFile : IRemuxSource
 {
+    public string Container => "MKV";
     private const uint IdEbml = 0x1A45DFA3, IdSegment = 0x18538067, IdInfo = 0x1549A966, IdTracks = 0x1654AE6B,
         IdCues = 0x1C53BB6B, IdCluster = 0x1F43B675, IdTimestamp = 0xE7;
 

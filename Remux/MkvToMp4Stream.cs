@@ -41,7 +41,7 @@ internal sealed class MkvToMp4Stream : Stream
         public int NalLengthSize = 4;
     }
 
-    private readonly MkvFile _mkv;
+    private readonly IRemuxSource _mkv;
     private readonly List<OutTrack> _tracks = new();
     private readonly Dictionary<ulong, OutTrack> _byNumber = new();
     private readonly Dictionary<ulong, MkvTrack> _textTracks = new();
@@ -82,14 +82,31 @@ internal sealed class MkvToMp4Stream : Stream
     /// <summary>The Matroska track number of each audio track, in the order Windows lists them.</summary>
     public IReadOnlyList<ulong> AudioTrackNumbers => _tracks.Where(t => !t.IsVideo).Select(t => t.Mkv.Number).ToList();
     public string Description { get; }
+    public string Container => _mkv.Container;
+
+    public static bool IsMp4(string path) => Path.GetExtension(path).ToLowerInvariant() is ".mp4" or ".m4v" or ".mov";
 
     /// <summary>Opens the file for remuxing, or returns null (with the reason) if it can't be remuxed.</summary>
     public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, out string reason)
     {
-        MkvFile? mkv = null;
+        IRemuxSource? mkv = null;
         try
         {
-            mkv = MkvFile.Open(path);
+            if (IsMp4(path))
+            {
+                // MP4 plays directly, except Dolby Vision profile 7, which Windows shows as HDR10: remuxed, it is
+                // converted to profile 8.1.
+                static bool Profile7(Mp4File f) =>
+                    f.Tracks.FirstOrDefault(t => t.Type == MkvTrack.Video) is { DvConfig: { Length: >= 5 } dv } && dv[2] >> 1 == 7;
+                var mp4 = Mp4File.Open(path, Profile7);
+                mkv = mp4;
+                if (!Profile7(mp4)) throw new NotSupportedException("not Dolby Vision profile 7, so Windows plays it directly");
+                if (mp4.DualTrackDolbyVision)
+                    throw new NotSupportedException("Dolby Vision profile 7 in two tracks (base and enhancement layer) is not supported");
+                if (Environment.GetEnvironmentVariable("DVPLAYER_DV_P7") == "keep" || !DolbyVisionConverter.Available)
+                    throw new NotSupportedException("profile 7 conversion is off or libdovi is missing");
+            }
+            else mkv = MkvFile.Open(path);
             var stream = new MkvToMp4Stream(mkv, target);
             reason = "";
             return stream;
@@ -102,7 +119,7 @@ internal sealed class MkvToMp4Stream : Stream
         }
     }
 
-    private MkvToMp4Stream(MkvFile mkv, AudioTarget target)
+    private MkvToMp4Stream(IRemuxSource mkv, AudioTarget target)
     {
         _mkv = mkv;
         ConversionTarget = target;

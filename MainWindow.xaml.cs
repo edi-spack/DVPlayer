@@ -277,7 +277,7 @@ public sealed partial class MainWindow : Window
     private async Task<MediaSource> CreateSourceAsync(string path)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
-        if (ext is ".mkv" or ".mk3d" && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
+        if ((ext is ".mkv" or ".mk3d" || MkvToMp4Stream.IsMp4(path)) && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
         {
             string reason = "";
             var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, out reason));
@@ -288,7 +288,7 @@ public sealed partial class MainWindow : Window
                 _remux = remux;
                 return MediaSource.CreateFromStream(new RemuxRandomAccessStream(remux), "video/mp4");
             }
-            AppLog.Write($"remux not possible, playing the MKV directly: {reason}");
+            AppLog.Write($"not remuxed, Windows plays the file directly: {reason}");
         }
         var file = await StorageFile.GetFileFromPathAsync(path);
         return MediaSource.CreateFromStorageFile(file);
@@ -426,7 +426,7 @@ public sealed partial class MainWindow : Window
         var parts = new List<string>();
         if (_fileInfo.Length > 0) parts.Add("File: " + _fileInfo);
         if (_videoInfo.Length > 0) parts.Add("Windows: " + DescribeWindowsVideo());
-        if (_remux != null) parts.Add("MKV remuxed to MP4 by DV Player");
+        if (_remux != null) parts.Add(_remux.Container == "MP4" ? "MP4 remuxed by DV Player" : "MKV remuxed to MP4 by DV Player");
         if (_remux?.DolbyVisionConversion is { } dvc) parts.Add($"Dolby Vision {dvc}");
         if (_remux is { ConvertedTracks.Count: > 0 } && _item != null)
         {
@@ -457,7 +457,7 @@ public sealed partial class MainWindow : Window
         if (!mp4)
             return $"{_videoInfo}, {_fileDv.BaseLayer} (no Dolby Vision: Windows applies it only to MP4)";
         if (_fileDv.Profile == 7 && _remux?.DolbyVisionConversion == null)
-            return $"{_videoInfo}, {_fileDv.BaseLayer} (Windows can't show Dolby Vision profile 7; in MKV files DV Player converts it to 8.1 when libdovi is installed)";
+            return $"{_videoInfo}, {_fileDv.BaseLayer} (Windows can't show Dolby Vision profile 7; DV Player converts it to 8.1 when libdovi is installed)";
         return DolbyVisionPluginLoaded()
             ? $"Dolby Vision active · {_videoInfo}"
             : $"{_videoInfo}, {_fileDv.BaseLayer} (Dolby Vision plugin not loaded: install Dolby Vision Extensions)";

@@ -77,13 +77,17 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
 ## Dolby Vision profile 7
 Profile 7 (UHD Blu-ray) has an HDR10 base layer plus an enhancement layer that a dual-layer decoder combines with it.
 Windows' Dolby Vision Extensions only handle single-layer Dolby Vision (profiles 5 and 8), so on their own they show
-profile 7 as plain HDR10. In a remuxed MKV, DV Player converts profile 7 to profile 8.1 while it plays, the same as
+profile 7 as plain HDR10. DV Player converts profile 7 to profile 8.1 while it plays, in MKV and MP4 files, the same as
 `dovi_tool -m 2 convert --discard`: the enhancement layer's NAL units are dropped, each frame's RPU is rewritten with
 libdovi, and the MP4 gets a profile 8.1 `dvvC` record (HDR10-compatible). Windows then applies Dolby Vision.
 - With a minimal enhancement layer (MEL, most discs) nothing visible is lost. With a full one (FEL) its extra detail
   is lost, but Windows would not have shown it anyway. The status line shows e.g. "Dolby Vision profile 7 (MEL) → 8.1".
 - Tested with a 60 s profile 7 MEL sample (4K, TrueHD Atmos): the video stream is byte-identical to dovi_tool's
-  conversion, and Windows reports Dolby Vision active. Profile 7 in MP4 files is not converted.
+  conversion, and Windows reports Dolby Vision active.
+- MP4 files: other MP4 files still play directly; a profile 7 MP4 goes through the same in-memory remuxer as MKV files
+  (so its DTS / TrueHD audio is converted too, and its text subtitles are drawn by DV Player). Supported: the
+  enhancement layer in the same track as the base layer (as ffmpeg and most tools write it), non-fragmented files.
+  Profile 7 with the enhancement layer in a second track, and fragmented MP4, play directly as HDR10.
 - `DVPLAYER_DV_P7=keep` turns the conversion off.
 
 ## Audio conversion
