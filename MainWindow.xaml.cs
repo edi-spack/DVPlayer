@@ -68,6 +68,8 @@ public sealed partial class MainWindow : Window
     private MkvToMp4Stream? _remux;
     private readonly ConcurrentQueue<(ulong Track, SubCue Cue)> _incomingRemuxCues = new();
     private readonly Dictionary<ulong, List<SubCue>> _remuxCues = new();
+    private readonly ConcurrentQueue<(ulong Track, RemuxImageCue Cue)> _incomingRemuxImages = new();
+    private readonly Dictionary<ulong, List<RemuxImageCue>> _remuxImages = new();
     private ulong _activeRemuxTrack;
 
     private sealed record Choice(string Text, int Embedded = -1, int External = -1, ulong Remuxed = 0)
@@ -212,7 +214,9 @@ public sealed partial class MainWindow : Window
             _remux?.Dispose();
             _remux = null;
             _remuxCues.Clear();
+            _remuxImages.Clear();
             while (_incomingRemuxCues.TryDequeue(out _)) { }
+            while (_incomingRemuxImages.TryDequeue(out _)) { }
             path = Path.GetFullPath(path); // StorageFile rejects forward slashes
             _path = path;
             _externalSubs.Clear();
@@ -271,6 +275,7 @@ public sealed partial class MainWindow : Window
             if (remux != null)
             {
                 remux.SubtitleCue += (track, cue) => _incomingRemuxCues.Enqueue((track, cue));
+                remux.ImageSubtitleCue += (track, cue) => _incomingRemuxImages.Enqueue((track, cue));
                 _remux = remux;
                 return MediaSource.CreateFromStream(new RemuxRandomAccessStream(remux), "video/mp4");
             }
@@ -508,7 +513,7 @@ public sealed partial class MainWindow : Window
         }
         if (_remux != null)
             foreach (var t in _remux.SubtitleTracks)
-                SubsBox.Items.Add(new Choice(Describe((int)t.Number - 1, null, t.Language, t.Name, ""), Remuxed: t.Number));
+                SubsBox.Items.Add(new Choice(Describe((int)t.Number - 1, null, t.Language, t.Name, "") + (t.IsImage ? " (image)" : ""), Remuxed: t.Number));
         for (int i = 0; i < _externalSubs.Count; i++)
             SubsBox.Items.Add(new Choice($"File: {_externalSubs[i].Name}", External: i));
 
@@ -580,6 +585,8 @@ public sealed partial class MainWindow : Window
             DrainRemuxCues();
             if (_remuxCues.TryGetValue(choice.Remuxed, out var list))
                 foreach (var c in list) _cues.Add(c);
+            if (_remuxImages.TryGetValue(choice.Remuxed, out var images))
+                foreach (var c in images) _images.Add(ToImageSub(c));
         }
         RenderSubtitles();
     }
@@ -675,8 +682,17 @@ public sealed partial class MainWindow : Window
         catch { }
     }
 
+    private static ImageSub ToImageSub(RemuxImageCue c) =>
+        new() { Start = c.Start, End = c.End, Canvas = c.Canvas, Source = c.Bounds, Decoder = c.Render };
+
     private void DrainRemuxCues()
     {
+        while (_incomingRemuxImages.TryDequeue(out var item))
+        {
+            if (!_remuxImages.TryGetValue(item.Track, out var list)) _remuxImages[item.Track] = list = new List<RemuxImageCue>();
+            list.Add(item.Cue);
+            if (item.Track == _activeRemuxTrack) _images.Add(ToImageSub(item.Cue));
+        }
         while (_incomingRemuxCues.TryDequeue(out var item))
         {
             if (!_remuxCues.TryGetValue(item.Track, out var list)) _remuxCues[item.Track] = list = new List<SubCue>();
@@ -745,14 +761,22 @@ public sealed partial class MainWindow : Window
         TextSubtitleBox.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var image = _images.At(t);
-        ShowImageSubtitle(image?.Image != null ? image : null);
+        ShowImageSubtitle(image is { HasPicture: true } ? image : null);
     }
 
     private void ShowImageSubtitle(ImageSub? sub)
     {
         if (sub != _shownImage)
         {
+            // Pictures drawn on demand are only kept while shown.
+            // Not disposed: SetBitmapAsync may still be copying it.
+            if (_shownImage is { Decoder: not null } old) old.Image = null;
             _shownImage = sub;
+            if (sub is { Image: null, Decoder: not null })
+            {
+                try { sub.Image = sub.Decoder(); }
+                catch (Exception ex) { AppLog.Write($"image subtitle at {sub.Start} failed: {ex.Message}"); }
+            }
             if (sub?.Image == null)
             {
                 ImageSubtitle.Source = null;

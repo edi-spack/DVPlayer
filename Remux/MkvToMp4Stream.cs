@@ -2,7 +2,7 @@ using System.Text;
 
 namespace DVPlayer.Remux;
 
-internal sealed record RemuxSubtitleTrack(ulong Number, string? Name, string Language, string CodecId);
+internal sealed record RemuxSubtitleTrack(ulong Number, string? Name, string Language, string CodecId, bool IsImage);
 
 /// <summary>
 /// Presents a Matroska file as a fragmented MP4 file, built on the fly, so Windows' MP4 reader (the only one that
@@ -31,6 +31,7 @@ internal sealed class MkvToMp4Stream : Stream
         public string Entry = "";        // sample entry type: hvc1, dvh1, avc1, mp4a, ac-3, ec-3
         public byte[]? Config;           // dac3 / dec3 payload, or the AAC AudioSpecificConfig
         public int ObjectType;           // esds objectTypeIndication for mp4a
+        public int BitsPerSample = 16;
         public double FrameTicks;        // duration of one frame (0 = unknown)
     }
 
@@ -38,6 +39,7 @@ internal sealed class MkvToMp4Stream : Stream
     private readonly List<OutTrack> _tracks = new();
     private readonly Dictionary<ulong, OutTrack> _byNumber = new();
     private readonly Dictionary<ulong, MkvTrack> _textTracks = new();
+    private readonly Dictionary<ulong, object> _imageTracks = new(); // track number -> PgsDecoder or VobSubDecoder
     private readonly uint _timescale;
     private readonly bool _unitTicks;
     private long _shift; // added to every Matroska timestamp, so the earliest one (which may be negative) becomes 0
@@ -51,6 +53,9 @@ internal sealed class MkvToMp4Stream : Stream
 
     /// <summary>A text subtitle line read from the file (raised on the thread that reads the stream).</summary>
     public event Action<ulong, SubCue>? SubtitleCue;
+
+    /// <summary>An image subtitle (PGS / VobSub) read from the file (raised on the thread that reads the stream).</summary>
+    public event Action<ulong, RemuxImageCue>? ImageSubtitleCue;
 
     public IReadOnlyList<RemuxSubtitleTrack> SubtitleTracks { get; }
     public IReadOnlyList<string> SkippedTracks { get; }
@@ -106,7 +111,11 @@ internal sealed class MkvToMp4Stream : Stream
                     break;
                 case MkvTrack.Subtitle when t.CodecId is "S_TEXT/UTF8" or "S_TEXT/ASS" or "S_TEXT/SSA" or "S_TEXT/WEBVTT":
                     _textTracks[t.Number] = t;
-                    subtitles.Add(new RemuxSubtitleTrack(t.Number, t.Name, t.Language, t.CodecId));
+                    subtitles.Add(new RemuxSubtitleTrack(t.Number, t.Name, t.Language, t.CodecId, IsImage: false));
+                    break;
+                case MkvTrack.Subtitle when t.CodecId is "S_HDMV/PGS" or "S_VOBSUB":
+                    _imageTracks[t.Number] = t.CodecId == "S_VOBSUB" ? new VobSubDecoder(t.CodecPrivate) : new PgsDecoder();
+                    subtitles.Add(new RemuxSubtitleTrack(t.Number, t.Name, t.Language, t.CodecId, IsImage: true));
                     break;
                 default:
                     skipped.Add($"{label} (not supported by the remuxer)");
@@ -210,6 +219,21 @@ internal sealed class MkvToMp4Stream : Stream
             o.Entry = "mp4a";
             o.ObjectType = 0x6B;
             samplesPerFrame = 1152;
+        }
+        else if (t.CodecId == "A_FLAC")
+        {
+            // CodecPrivate: "fLaC" followed by metadata blocks; the first is STREAMINFO (34 bytes).
+            var cp = t.CodecPrivate;
+            if (cp == null || cp.Length < 42 || cp[0] != 'f' || cp[1] != 'L' || cp[2] != 'a' || cp[3] != 'C' || (cp[4] & 0x7F) != 0) return null;
+            o.Entry = "fLaC";
+            o.Config = cp[8..42];
+            int minBlock = (cp[8] << 8) | cp[9], maxBlock = (cp[10] << 8) | cp[11];
+            int sr = (cp[18] << 12) | (cp[19] << 4) | (cp[20] >> 4);
+            if (sr > 0) rate = sr;
+            t.SampleRate = rate;
+            t.Channels = ((cp[20] >> 1) & 7) + 1;
+            o.BitsPerSample = (((cp[20] & 1) << 4) | (cp[21] >> 4)) + 1;
+            samplesPerFrame = minBlock == maxBlock && maxBlock > 0 ? maxBlock : 4096;
         }
         else if (t.CodecId == "A_AC3") { o.Entry = "ac-3"; samplesPerFrame = 1536; }
         else if (t.CodecId == "A_EAC3") { o.Entry = "ec-3"; samplesPerFrame = 1536; }
@@ -385,12 +409,16 @@ internal sealed class MkvToMp4Stream : Stream
         var m = t.Mkv;
         int rate = (int)Math.Round(m.SampleRate > 0 ? m.SampleRate : 48000);
         w.Zeros(6); w.U16(1); w.Zeros(8);
-        w.U16(Math.Max(1, m.Channels)); w.U16(16); w.U16(0); w.U16(0);
+        w.U16(Math.Max(1, m.Channels)); w.U16(t.BitsPerSample); w.U16(0); w.U16(0);
         w.U32(rate < 65536 ? (uint)rate << 16 : 0);
         switch (t.Entry)
         {
             case "ac-3": w.Box("dac3", () => w.Bytes(t.Config)); break;
             case "ec-3": w.Box("dec3", () => w.Bytes(t.Config)); break;
+            case "fLaC":
+                // FLAC in ISO-BMFF: the STREAMINFO block, marked as the last metadata block.
+                w.FullBox("dfLa", 0, 0, () => { w.U8(0x80); w.U24(34); w.Bytes(t.Config); });
+                break;
             default: WriteEsds(w, t.ObjectType, t.Config); break;
         }
     });
@@ -676,10 +704,28 @@ internal sealed class MkvToMp4Stream : Stream
 
     private void EmitSubtitles(int index, List<MkvFrame> frames)
     {
-        if (_textTracks.Count == 0 || !_subtitlesSent.Add(index) || SubtitleCue == null) return;
+        if (_textTracks.Count + _imageTracks.Count == 0 || !_subtitlesSent.Add(index)) return;
         foreach (var f in frames)
         {
-            if (!_textTracks.TryGetValue(f.Track, out var track)) continue;
+            if (_imageTracks.TryGetValue(f.Track, out var decoder))
+            {
+                var imageStart = UnitsToTime(f.Timestamp + _shift);
+                TimeSpan? duration = f.Duration > 0 ? UnitsToTime(f.Duration) : null;
+                List<RemuxImageCue> cues;
+                try
+                {
+                    cues = decoder is PgsDecoder pgs ? pgs.Feed(f.Data, imageStart, duration) : ((VobSubDecoder)decoder).Feed(f.Data, imageStart);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Write($"image subtitle at {imageStart} failed: {ex.Message}");
+                    continue;
+                }
+                foreach (var cue in cues)
+                    try { ImageSubtitleCue?.Invoke(f.Track, cue); } catch { }
+                continue;
+            }
+            if (!_textTracks.TryGetValue(f.Track, out var track) || SubtitleCue == null) continue;
             string text = DecodeText(track.CodecId, f.Data);
             if (text.Length == 0) continue;
             long durationUnits = f.Duration > 0 ? f.Duration

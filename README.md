@@ -51,15 +51,19 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
   description, next to `hvcC`; the per-frame Dolby Vision metadata (RPU) travels inside the HEVC frames. Profile 8 uses
   the `hvc1` sample entry, profile 5 `dvh1` (override with `DVPLAYER_DV_SAMPLE_ENTRY=hvc1|hev1|dvh1|dvhe`). HDR10
   colour, mastering display and light level metadata are copied into `colr`, `mdcv` and `clli`.
-- Carried over: the first HEVC or AVC video track; AAC, AC-3, E-AC-3 and MP3 audio; text subtitles (SRT, ASS/SSA,
-  WebVTT), which DV Player reads itself and draws like other subtitles, offset included.
-- Left out: DTS, TrueHD, FLAC, Opus and Vorbis audio (Windows has no decoder for most of them in MP4), and image
-  subtitles (PGS, VobSub). If the MKV can't be remuxed (no HEVC/AVC video, clusters of unknown size, encrypted), it is
-  played directly as before. Set `DVPLAYER_REMUX=0` to always play MKV files directly.
+- Carried over: the first HEVC or AVC video track; AAC, AC-3, E-AC-3, MP3 and FLAC audio; text subtitles (SRT,
+  ASS/SSA, WebVTT) and image subtitles (PGS from Blu-rays, VobSub from DVDs). DV Player reads the subtitles itself and
+  draws them like other subtitles, offset included; PGS and VobSub pictures are decoded only when they are shown.
+- Left out: DTS and TrueHD (Windows has no decoder for them), Opus (Windows decodes it, but its MP4 reader refuses
+  Opus in MP4) and Vorbis (no common MP4 mapping). If the MKV can't be remuxed (no HEVC/AVC video, clusters of
+  unknown size, encrypted), it is played directly as before. Set `DVPLAYER_REMUX=0` to always play MKV files directly.
+- FLAC: Windows accepted 16-bit FLAC in MP4 in testing; a 24-bit FLAC track was listed as unsupported.
 - Opening a very large MKV from a hard disk takes a little longer than before, because of the cluster index.
 - Diagnostics: `DVPlayer.exe --remux input.mkv output.mp4` writes the virtual MP4 to a file (result in
   `output.mp4.log`); `DVPlayer.exe --mf-transcode input.mkv output.mp4` lets Windows' media pipeline read it and
-  transcode it to H.264.
+  transcode it to H.264; `DVPlayer.exe --verify input.mkv 4000` reads the virtual MP4 in random pieces from several
+  threads and checks that the bytes always match (result in `input.mkv.verify.log`). `--remux` also saves the
+  image subtitles it finds as PNG files next to the output.
 
 ## Status line
 - **File:** what the file declares, read from its Dolby Vision configuration record (e.g. "Dolby Vision profile 8.1").

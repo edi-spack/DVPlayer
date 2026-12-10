@@ -188,7 +188,10 @@ internal sealed class ImageSub
 {
     public required TimeSpan Start { get; init; }
     public TimeSpan? End { get; set; }
-    public Windows.Graphics.Imaging.SoftwareBitmap? Image { get; init; } // Bgra8, premultiplied
+    public Windows.Graphics.Imaging.SoftwareBitmap? Image { get; set; } // Bgra8, premultiplied
+    /// <summary>Draws Image on demand (subtitles from a remuxed MKV); then Image is only kept while shown.</summary>
+    public Func<Windows.Graphics.Imaging.SoftwareBitmap?>? Decoder { get; init; }
+    public bool HasPicture => Image != null || Decoder != null;
     public Windows.Graphics.RectInt32 Source { get; init; } // where the image sits on the canvas
     public Windows.Graphics.SizeInt32 Canvas { get; init; } // e.g. 1920×1080 for Blu-ray PGS
 }
@@ -200,7 +203,7 @@ internal sealed class ImageCueStore
 
     public void Clear()
     {
-        foreach (var s in _subs) s.Image?.Dispose();
+        foreach (var s in _subs) { s.Image?.Dispose(); s.Image = null; }
         _subs.Clear();
     }
 
