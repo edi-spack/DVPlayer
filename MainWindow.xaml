@@ -69,6 +69,70 @@
             </StackPanel>
         </Grid>
 
+        <!-- Fullscreen title bar: appears when the pointer reaches the top edge of the screen. -->
+        <Grid x:Name="TopBar"
+              Grid.Row="0"
+              Height="40"
+              VerticalAlignment="Top"
+              Visibility="Collapsed"
+              Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}"
+              BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+              BorderThickness="0,0,0,1">
+            <Grid.Resources>
+                <Style x:Key="CaptionButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                    <Setter Property="Width" Value="46" />
+                    <Setter Property="Height" Value="40" />
+                    <Setter Property="Padding" Value="0" />
+                    <Setter Property="CornerRadius" Value="0" />
+                    <Setter Property="BorderThickness" Value="0" />
+                    <Setter Property="Background" Value="Transparent" />
+                    <Setter Property="IsTabStop" Value="False" />
+                </Style>
+            </Grid.Resources>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="TopBarTitle"
+                       Margin="16,0,16,0"
+                       VerticalAlignment="Center"
+                       Style="{ThemeResource CaptionTextBlockStyle}"
+                       TextTrimming="CharacterEllipsis"
+                       Text="DV Player" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button Style="{StaticResource CaptionButton}"
+                        Click="OnFullscreenClick"
+                        AutomationProperties.Name="Exit full screen"
+                        ToolTipService.ToolTip="Exit full screen (Esc)">
+                    <FontIcon Glyph="&#xE73F;" FontSize="14" />
+                </Button>
+                <Button Style="{StaticResource CaptionButton}"
+                        Click="OnMinimizeClick"
+                        AutomationProperties.Name="Minimize"
+                        ToolTipService.ToolTip="Minimize">
+                    <FontIcon Glyph="&#xE921;" FontSize="10" />
+                </Button>
+                <Button Style="{StaticResource CaptionButton}"
+                        Click="OnRestoreClick"
+                        AutomationProperties.Name="Restore down"
+                        ToolTipService.ToolTip="Restore down">
+                    <FontIcon Glyph="&#xE923;" FontSize="10" />
+                </Button>
+                <Button Style="{StaticResource CaptionButton}"
+                        Click="OnCloseClick"
+                        AutomationProperties.Name="Close"
+                        ToolTipService.ToolTip="Close">
+                    <Button.Resources>
+                        <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#C42B1C" />
+                        <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#B22A1B" />
+                        <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="White" />
+                        <SolidColorBrush x:Key="ButtonForegroundPressed" Color="White" />
+                    </Button.Resources>
+                    <FontIcon Glyph="&#xE8BB;" FontSize="10" />
+                </Button>
+            </StackPanel>
+        </Grid>
+
         <!-- Control bar -->
         <Grid x:Name="Bar"
               Grid.Row="1"

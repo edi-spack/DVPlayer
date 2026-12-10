@@ -995,7 +995,10 @@ public sealed partial class MainWindow : Window
             if (_windowActive) OnUserActivity();
         }
 
+        if (_fullscreen && _windowActive) UpdateTopBar(cursor);
+
         if (_fullscreen && Bar.Visibility == Visibility.Visible && (DateTime.UtcNow - _lastActivity).TotalSeconds > 3
+            && TopBar.Visibility != Visibility.Visible
             && !_seekDragging && !AudioBox.IsDropDownOpen && !ConvertBox.IsDropDownOpen && !SubsBox.IsDropDownOpen && !_dialogOpen
             && s.PlaybackState == MediaPlaybackState.Playing)
         {
@@ -1035,11 +1038,54 @@ public sealed partial class MainWindow : Window
             Grid.SetRowSpan(VideoArea, 1);
             FullscreenIcon.Symbol = Symbol.FullScreen;
             Bar.Visibility = Visibility.Visible;
+            TopBar.Visibility = Visibility.Collapsed;
             if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
         }
         AppLog.Write($"fullscreen={_fullscreen} size={AppWindow.Size.Width}x{AppWindow.Size.Height} dpi={NativeMethods.GetDpiForWindow(_hwnd)}");
         LayoutSubtitles();
     }
+
+    /// <summary>
+    /// Fullscreen title bar: shown when the pointer touches the top edge of the window, hidden when it moves below the
+    /// bar (like Windows Media Player).
+    /// </summary>
+    private void UpdateTopBar(NativeMethods.POINT cursor)
+    {
+        double scale = NativeMethods.GetDpiForWindow(_hwnd) / 96.0;
+        var pos = AppWindow.Position;
+        var size = AppWindow.Size;
+        bool inside = cursor.X >= pos.X && cursor.X < pos.X + size.Width && cursor.Y >= pos.Y && cursor.Y < pos.Y + size.Height;
+        int y = cursor.Y - pos.Y;
+        if (TopBar.Visibility != Visibility.Visible)
+        {
+            if (inside && y <= 1)
+            {
+                TopBarTitle.Text = Title;
+                TopBar.Visibility = Visibility.Visible;
+                if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
+            }
+        }
+        else if (!inside || y > (TopBar.ActualHeight + 8) * scale)
+        {
+            TopBar.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OnMinimizeClick(object sender, RoutedEventArgs e)
+    {
+        TopBar.Visibility = Visibility.Collapsed;
+        NativeMethods.ShowWindow(_hwnd, 6); // SW_MINIMIZE; restoring it from the taskbar returns to fullscreen
+    }
+
+    /// <summary>Leaves fullscreen to a normal (not maximized) window.</summary>
+    private void OnRestoreClick(object sender, RoutedEventArgs e)
+    {
+        if (_fullscreen) ToggleFullscreen();
+        if (_windowedPresenter.State == OverlappedPresenterState.Maximized) _windowedPresenter.Restore();
+        FocusVideo();
+    }
+
+    private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 
     // ------------------------------------------------------------------ HDR display
 
@@ -1521,6 +1567,7 @@ internal static partial class NativeMethods
     public struct POINT { public int X, Y; }
 
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] public static extern int ShowCursor(bool show);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
 }
