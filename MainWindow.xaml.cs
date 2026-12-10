@@ -151,7 +151,7 @@ public sealed partial class MainWindow : Window
     private void OnClosed(object sender, WindowEventArgs args)
     {
         _timer.Stop();
-        if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
+        SetCursorVisible(true);
         _player.Pause();
         _player.Source = null;
         Video.SetMediaPlayer(null);
@@ -896,7 +896,7 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>Height of the control bar where it floats over the video (fullscreen), in DIPs.</summary>
-    private double BarOverlap => _fullscreen && Bar.Visibility == Visibility.Visible ? Bar.ActualHeight : 0;
+    private double BarOverlap => Bar.Visibility == Visibility.Visible ? Bar.ActualHeight : 0;
 
     /// <summary>
     /// Maps an image subtitle from its canvas (e.g. 1920×1080) onto the video as shown on screen.
@@ -995,20 +995,26 @@ public sealed partial class MainWindow : Window
         if (NativeMethods.GetCursorPos(out var cursor) && (cursor.X != _lastCursorPos.X || cursor.Y != _lastCursorPos.Y))
         {
             _lastCursorPos = cursor;
-            if (_windowActive) OnUserActivity();
+            if (_windowActive && PointerOverWindow(cursor)) OnUserActivity();
         }
 
         if (_fullscreen && _windowActive) UpdateTopBar(cursor);
 
-        if (_fullscreen && Bar.Visibility == Visibility.Visible && (DateTime.UtcNow - _lastActivity).TotalSeconds > 3
-            && TopBar.Visibility != Visibility.Visible
+        if (Bar.Visibility == Visibility.Visible && (DateTime.UtcNow - _lastActivity).TotalSeconds > 3
+            && TopBar.Visibility != Visibility.Visible && !PointerOverBar(cursor)
             && !_seekDragging && !AudioBox.IsDropDownOpen && !ConvertBox.IsDropDownOpen && !SubsBox.IsDropDownOpen && !_dialogOpen
             && s.PlaybackState == MediaPlaybackState.Playing)
         {
             Bar.Visibility = Visibility.Collapsed;
             FocusVideo();
-            if (!_cursorHidden) { NativeMethods.ShowCursor(false); _cursorHidden = true; }
             LayoutSubtitles();
+            // Hide the pointer once the bar has slid out, if it is still over the window and nothing moved.
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
+            {
+                await Task.Delay(220);
+                if (Bar.Visibility != Visibility.Visible && _windowActive && NativeMethods.GetCursorPos(out var c) && PointerOverWindow(c))
+                    SetCursorVisible(false);
+            });
         }
     }
 
@@ -1017,8 +1023,8 @@ public sealed partial class MainWindow : Window
     private void OnUserActivity()
     {
         _lastActivity = DateTime.UtcNow;
-        if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
-        if (_fullscreen && Bar.Visibility != Visibility.Visible)
+        SetCursorVisible(true);
+        if (Bar.Visibility != Visibility.Visible)
         {
             Bar.Visibility = Visibility.Visible;
             LayoutSubtitles();
@@ -1035,21 +1041,52 @@ public sealed partial class MainWindow : Window
         if (_fullscreen)
         {
             AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
-            Grid.SetRowSpan(VideoArea, 2); // the bar floats over the picture
             FullscreenIcon.Symbol = Symbol.BackToWindow;
             _lastActivity = DateTime.UtcNow;
         }
         else
         {
             AppWindow.SetPresenter(_windowedPresenter);
-            Grid.SetRowSpan(VideoArea, 1);
             FullscreenIcon.Symbol = Symbol.FullScreen;
             Bar.Visibility = Visibility.Visible;
             TopBar.Visibility = Visibility.Collapsed;
-            if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
+            SetCursorVisible(true);
         }
         AppLog.Write($"fullscreen={_fullscreen} size={AppWindow.Size.Width}x{AppWindow.Size.Height} dpi={NativeMethods.GetDpiForWindow(_hwnd)}");
         LayoutSubtitles();
+    }
+
+    /// <summary>
+    /// Windows hides the pointer while its show counter is below zero; calls elsewhere (or a mismatch) can leave the
+    /// counter off by one, so this counts until the pointer really is hidden or shown.
+    /// </summary>
+    private void SetCursorVisible(bool visible)
+    {
+        if (visible == !_cursorHidden) return;
+        _cursorHidden = !visible;
+        for (int i = 0; i < 16; i++)
+        {
+            int count = NativeMethods.ShowCursor(visible);
+            if (visible ? count >= 0 : count < 0) break;
+        }
+    }
+
+    private bool PointerOverWindow(NativeMethods.POINT p)
+    {
+        var pos = AppWindow.Position;
+        var size = AppWindow.Size;
+        return p.X >= pos.X && p.X < pos.X + size.Width && p.Y >= pos.Y && p.Y < pos.Y + size.Height;
+    }
+
+    /// <summary>True if the pointer rests on the visible control bar (it stays while the pointer is on it).</summary>
+    private bool PointerOverBar(NativeMethods.POINT p)
+    {
+        if (Bar.Visibility != Visibility.Visible || Root.XamlRoot == null || !PointerOverWindow(p)) return false;
+        double scale = Root.XamlRoot.RasterizationScale;
+        var client = new NativeMethods.POINT { X = p.X, Y = p.Y };
+        NativeMethods.ScreenToClient(_hwnd, ref client);
+        var top = Bar.TransformToVisual(Root).TransformPoint(new Windows.Foundation.Point(0, 0));
+        return client.Y / scale >= top.Y;
     }
 
     private void SetWindowTransitions(bool on)
@@ -1104,7 +1141,7 @@ public sealed partial class MainWindow : Window
             {
                 TopBarTitle.Text = Title;
                 TopBar.Visibility = Visibility.Visible;
-                if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
+                SetCursorVisible(true);
             }
         }
         else if (!inside || y > (TopBar.ActualHeight + 8) * scale)
@@ -1602,6 +1639,7 @@ internal static partial class NativeMethods
 
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
     [DllImport("user32.dll")] public static extern int ShowCursor(bool show);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);

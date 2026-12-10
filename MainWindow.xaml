@@ -19,8 +19,9 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Video. In fullscreen this spans both rows and the bar floats over its bottom. -->
+        <!-- Video. It spans both rows: the control bar floats over its bottom and slides away while playing. -->
         <Grid x:Name="VideoArea"
+              Grid.RowSpan="2"
               Background="Black"
               DoubleTapped="OnVideoDoubleTapped"
               SizeChanged="OnVideoAreaSizeChanged">
