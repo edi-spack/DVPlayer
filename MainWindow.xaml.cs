@@ -117,6 +117,9 @@ public sealed partial class MainWindow : Window
         _player.PlaybackSession.NaturalVideoSizeChanged += (_, _) => Ui(LayoutSubtitles);
         Video.SetMediaPlayer(_player);
 
+        SetSlideAnimations(TopBar, fromTop: true);
+        SetSlideAnimations(Bar, fromTop: false);
+
         // ---- controls ----
         OffsetBox.NumberFormatter = new DecimalFormatter
         {
@@ -1024,6 +1027,10 @@ public sealed partial class MainWindow : Window
 
     private void ToggleFullscreen()
     {
+        // Windows animates the window leaving the maximized state (a zoom out) on the way to fullscreen; switch
+        // without window animations, and turn them back on afterwards (for minimize / maximize).
+        SetWindowTransitions(false);
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () => { await Task.Delay(500); SetWindowTransitions(true); });
         _fullscreen = !_fullscreen;
         if (_fullscreen)
         {
@@ -1043,6 +1050,41 @@ public sealed partial class MainWindow : Window
         }
         AppLog.Write($"fullscreen={_fullscreen} size={AppWindow.Size.Width}x{AppWindow.Size.Height} dpi={NativeMethods.GetDpiForWindow(_hwnd)}");
         LayoutSubtitles();
+    }
+
+    private void SetWindowTransitions(bool on)
+    {
+        int disabled = on ? 0 : 1;
+        NativeMethods.DwmSetWindowAttribute(_hwnd, 3 /* DWMWA_TRANSITIONS_FORCEDISABLED */, ref disabled, sizeof(int));
+    }
+
+    /// <summary>
+    /// Bars slide in and out when they are shown and hidden: the title bar from the top edge, the control bar from
+    /// the bottom edge. The distance follows the bar's height.
+    /// </summary>
+    private static void SetSlideAnimations(FrameworkElement bar, bool fromTop)
+    {
+        void Apply()
+        {
+            var compositor = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(bar).Compositor;
+            float h = (float)Math.Max(bar.ActualHeight, 40) + 2;
+            var offscreen = new System.Numerics.Vector3(0, fromTop ? -h : h, 0);
+            var show = compositor.CreateVector3KeyFrameAnimation();
+            show.Target = "Translation";
+            show.InsertKeyFrame(0, offscreen);
+            show.InsertKeyFrame(1, System.Numerics.Vector3.Zero, compositor.CreateCubicBezierEasingFunction(new(0.1f, 0.9f), new(0.2f, 1f)));
+            show.Duration = TimeSpan.FromMilliseconds(250);
+            var hide = compositor.CreateVector3KeyFrameAnimation();
+            hide.Target = "Translation";
+            hide.InsertKeyFrame(0, System.Numerics.Vector3.Zero);
+            hide.InsertKeyFrame(1, offscreen, compositor.CreateCubicBezierEasingFunction(new(0.7f, 0f), new(1f, 0.5f)));
+            hide.Duration = TimeSpan.FromMilliseconds(200);
+            Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.SetImplicitShowAnimation(bar, show);
+            Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.SetImplicitHideAnimation(bar, hide);
+        }
+        Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.SetIsTranslationEnabled(bar, true);
+        Apply();
+        bar.SizeChanged += (_, e) => { if (e.NewSize.Height > 0 && e.NewSize.Height != e.PreviousSize.Height) Apply(); };
     }
 
     /// <summary>
@@ -1560,6 +1602,7 @@ internal static partial class NativeMethods
 
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
     [DllImport("user32.dll")] public static extern int ShowCursor(bool show);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
 }
