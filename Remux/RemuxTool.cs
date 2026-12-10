@@ -29,6 +29,29 @@ internal static class RemuxTool
                     $"; {watch.ElapsedMilliseconds} ms\n");
                 return;
             }
+            if (mode == "--subs")
+            {
+                // An external subtitle file as the player reads it; the first pictures of image subtitles as PNG.
+                var text = new System.Text.StringBuilder();
+                foreach (var sub in ExternalSubtitles.Load(input, 24000 / 1001.0))
+                {
+                    text.Append($"{sub.Name}: {sub.Format}, {sub.Count} entries\n");
+                    foreach (var c in sub.Cues.Take(6)) text.Append($"  {c.Start:hh\\:mm\\:ss\\.fff} - {c.End:hh\\:mm\\:ss\\.fff}  {c.Text.Replace("\n", " | ")}\n");
+                    if (sub.Cues.Count > 6) text.Append($"  ... last: {sub.Cues[^1].Start:hh\\:mm\\:ss\\.fff} {sub.Cues[^1].Text.Replace("\n", " | ")}\n");
+                    int n = 0;
+                    foreach (var c in sub.Images ?? new())
+                    {
+                        if (n >= 6) { text.Append("  ...\n"); break; }
+                        using var bitmap = c.Render?.Invoke();
+                        string png = $"{output}.{sub.Name.GetHashCode() & 0xFFFF:X4}_{(long)c.Start.TotalMilliseconds:D7}.png";
+                        if (bitmap != null) await SavePngAsync(bitmap, png);
+                        text.Append($"  {c.Start:hh\\:mm\\:ss\\.fff} canvas {c.Canvas.Width}x{c.Canvas.Height} at {c.Bounds.X},{c.Bounds.Y} {c.Bounds.Width}x{c.Bounds.Height}{(bitmap != null ? " -> " + Path.GetFileName(png) : " (clear)")}\n");
+                        n++;
+                    }
+                }
+                File.WriteAllText(output, text.ToString());
+                return;
+            }
             if (mode == "--info")
             {
                 // The info dialog's first two columns, as text (the third needs playback).

@@ -65,19 +65,8 @@ internal static class SubtitleParser
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
     }
 
-    public static List<SubCue> Load(string path)
-    {
-        string text = ReadText(path);
-        string ext = Path.GetExtension(path).ToLowerInvariant();
-        return ext switch
-        {
-            ".ass" or ".ssa" => ParseAss(text),
-            _ => ParseSrtOrVtt(text), // .srt, .vtt and anything SRT-like
-        };
-    }
-
     /// <summary>UTF-8 / UTF-16 (BOM) first; if the bytes are not valid UTF-8, fall back to Windows-1250 (Central European, incl. Romanian).</summary>
-    private static string ReadText(string path)
+    public static string ReadText(string path)
     {
         byte[] bytes = File.ReadAllBytes(path);
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
@@ -97,7 +86,7 @@ internal static class SubtitleParser
         @"(?<s>(\d+:)?\d{1,2}:\d{1,2}[,.]\d{1,3})\s*-->\s*(?<e>(\d+:)?\d{1,2}:\d{1,2}[,.]\d{1,3})",
         RegexOptions.Compiled);
 
-    private static List<SubCue> ParseSrtOrVtt(string text)
+    public static List<SubCue> ParseSrtOrVtt(string text)
     {
         var cues = new List<SubCue>();
         var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
@@ -122,7 +111,7 @@ internal static class SubtitleParser
         return cues;
     }
 
-    private static List<SubCue> ParseAss(string text)
+    public static List<SubCue> ParseAss(string text)
     {
         var cues = new List<SubCue>();
         int startIdx = 1, endIdx = 2, textIdx = 9, fieldCount = 10;

@@ -29,13 +29,19 @@ FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi
 | Seek | click or drag the bar | |
 | Audio track | "Audio" list | |
 | Subtitle track (embedded or loaded) | "Subs" list | |
-| Load external subtitles (.srt .ass .ssa .vtt) | "Load…" or drag the file onto the window | |
+| Load external subtitles (see below) | "Load…" or drag the file onto the window | |
 | Subtitle offset (+ = later) | the number box and its ▲ / ▼ buttons | `[` / `]` (±0.1 s) |
 | Volume | slider | Up / Down |
 | Fullscreen | fullscreen button or double-click video | F / F11, Esc to leave |
 | Window buttons in fullscreen (minimize, exit full screen in place of maximize, close) | move the pointer to the top edge of the screen | |
 | Open file | "Open…", drag & drop | Ctrl+O |
 | File, transformation and playback details | ⓘ button | I |
+
+External subtitle formats (recognised by their content, so a .sub or .txt file can be any of its kinds):
+- text: SubRip (.srt), WebVTT (.vtt), ASS / SSA, MicroDVD (.sub / .txt, frame-based: the file's own frame rate line
+  or the video's), SubViewer (.sub), MPL2 (.mpl / .txt), TMPlayer (.txt), SAMI (.smi, the first language),
+  TTML / DFXP (.ttml .dfxp .xml), YouTube (.sbv). Styling is not kept.
+- pictures: Blu-ray PGS (.sup) and DVD VobSub (.idx + .sub; pick either file, every language is listed).
 
 Subtitle files next to the video whose names start with the video's name are listed automatically.
 Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
@@ -142,6 +148,7 @@ The ⓘ button (or I) opens three columns:
   subtitles.
 
 `DVPlayer.exe --info input result.txt` writes the first two columns as text, without playing anything.
+`DVPlayer.exe --subs file result.txt` shows how a subtitle file is read (and saves the first pictures as PNG).
 
 ## Status line
 - **File:** what the file declares, read from its Dolby Vision configuration record (e.g. "Dolby Vision profile 8.1").

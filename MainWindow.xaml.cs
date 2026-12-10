@@ -27,7 +27,6 @@ namespace DVPlayer;
 
 public sealed partial class MainWindow : Window
 {
-    private static readonly string[] SubtitleExtensions = { ".srt", ".vtt", ".ass", ".ssa" };
     private static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts" };
     private static readonly TimeSpan SkipStep = TimeSpan.FromSeconds(10);
 
@@ -50,7 +49,7 @@ public sealed partial class MainWindow : Window
     private readonly ConcurrentQueue<ImageSub> _incomingImages = new();
     private readonly ConcurrentQueue<(TimeSpan Start, TimeSpan End)> _exitedImages = new();
     private ImageSub? _shownImage;
-    private readonly List<(string Name, List<SubCue> Cues)> _externalSubs = new();
+    private readonly List<ExternalSubtitle> _externalSubs = new();
 
     private bool _updatingUi;
     private bool _settingSeek;
@@ -314,9 +313,11 @@ public sealed partial class MainWindow : Window
         {
             string dir = Path.GetDirectoryName(mediaPath)!;
             string stem = Path.GetFileNameWithoutExtension(mediaPath);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var f in Directory.EnumerateFiles(dir, stem + "*"))
             {
-                if (SubtitleExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                // .idx + .sub is one VobSub subtitle: read it once.
+                if (ExternalSubtitles.Extensions.Contains(Path.GetExtension(f).ToLowerInvariant()) && seen.Add(ExternalSubtitles.Canonical(f)))
                     AddExternalSubtitle(f, select: false);
             }
         }
@@ -622,7 +623,7 @@ public sealed partial class MainWindow : Window
             foreach (var t in _remux.SubtitleTracks)
                 SubsBox.Items.Add(new Choice(Describe((int)t.Number - 1, null, t.Language, t.Name, "") + (t.IsImage ? " (image)" : ""), Remuxed: t.Number));
         for (int i = 0; i < _externalSubs.Count; i++)
-            SubsBox.Items.Add(new Choice($"File: {_externalSubs[i].Name}", External: i));
+            SubsBox.Items.Add(new Choice($"File: {_externalSubs[i].Name}{(_externalSubs[i].IsImage ? " (image)" : "")}", External: i));
 
         int restore = 0;
         if (current != null)
@@ -683,7 +684,10 @@ public sealed partial class MainWindow : Window
         }
         else if (choice.External >= 0 && choice.External < _externalSubs.Count)
         {
-            foreach (var c in _externalSubs[choice.External].Cues) _cues.Add(c);
+            var sub = _externalSubs[choice.External];
+            foreach (var c in sub.Cues) _cues.Add(c);
+            if (sub.Images != null)
+                foreach (var c in sub.Images) _images.Add(ToImageSub(c));
         }
         else if (choice.Remuxed > 0)
         {
@@ -812,7 +816,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var path = await PickFileAsync(SubtitleExtensions);
+            var path = await PickFileAsync(ExternalSubtitles.Extensions);
             if (path != null) AddExternalSubtitle(path, select: true);
         }
         catch (Exception ex)
@@ -823,35 +827,55 @@ public sealed partial class MainWindow : Window
 
     private void AddExternalSubtitle(string path, bool select)
     {
-        List<SubCue> cues;
+        List<ExternalSubtitle> loaded;
         try
         {
-            cues = SubtitleParser.Load(path);
+            loaded = ExternalSubtitles.Load(path, VideoFrameRate());
         }
         catch (Exception ex)
         {
-            if (select) _ = ShowMessageAsync("Could not read subtitles", ex.Message);
+            AppLog.Write($"subtitles {path}: {ex.Message}");
+            if (select) _ = ShowMessageAsync("Could not read subtitles", ex.Message.Length > 0 ? char.ToUpper(ex.Message[0]) + ex.Message[1..] : ex.Message);
             return;
         }
-        if (cues.Count == 0)
+        loaded.RemoveAll(s => s.Count == 0);
+        if (loaded.Count == 0)
         {
             if (select) _ = ShowMessageAsync("No subtitles found", "No subtitle lines were found in that file.");
             return;
         }
-        string name = Path.GetFileName(path);
-        int index = _externalSubs.FindIndex(s => s.Name == name);
-        if (index >= 0) _externalSubs[index] = (name, cues);
-        else { _externalSubs.Add((name, cues)); index = _externalSubs.Count - 1; }
+        int first = -1;
+        foreach (var sub in loaded)
+        {
+            AppLog.Write($"subtitles {sub.Name}: {sub.Format}, {sub.Count} entries");
+            int index = _externalSubs.FindIndex(s => s.Name == sub.Name);
+            if (index >= 0) _externalSubs[index] = sub;
+            else { _externalSubs.Add(sub); index = _externalSubs.Count - 1; }
+            if (first < 0) first = index;
+        }
 
         RefreshSubtitleTracks();
         if (select)
         {
             _updatingUi = true;
             for (int i = 0; i < SubsBox.Items.Count; i++)
-                if (SubsBox.Items[i] is Choice c && c.External == index) { SubsBox.SelectedIndex = i; break; }
+                if (SubsBox.Items[i] is Choice c && c.External == first) { SubsBox.SelectedIndex = i; break; }
             _updatingUi = false;
             ApplySubtitleChoice(SubsBox.SelectedItem as Choice);
         }
+    }
+
+    /// <summary>The video's frame rate (MicroDVD subtitles count frames); 23.976 if not known.</summary>
+    private double VideoFrameRate()
+    {
+        if (_remux?.Source.Tracks.FirstOrDefault(t => t.Type == Remux.MkvTrack.Video) is { DefaultDurationNs: > 0 } v) return 1e9 / v.DefaultDurationNs;
+        try
+        {
+            if (_item is { VideoTracks.Count: > 0 } && _item.VideoTracks[0].GetEncodingProperties().FrameRate is { Denominator: > 0 } r && r.Numerator > 0)
+                return r.Numerator / (double)r.Denominator;
+        }
+        catch { }
+        return 24000 / 1001.0;
     }
 
     private double Offset => double.IsNaN(OffsetBox.Value) ? 0 : OffsetBox.Value;
@@ -1384,8 +1408,8 @@ public sealed partial class MainWindow : Window
         for (int i = 0; i < _externalSubs.Count; i++)
             list.Add(new InfoSection($"External subtitles {i + 1}")
                 .Add("File", _externalSubs[i].Name)
-                .Add("Format", Path.GetExtension(_externalSubs[i].Name).TrimStart('.').ToUpperInvariant())
-                .Add("Lines", _externalSubs[i].Cues.Count.ToString("N0")));
+                .Add("Format", _externalSubs[i].Format)
+                .Add(_externalSubs[i].IsImage ? "Pictures" : "Lines", _externalSubs[i].Count.ToString("N0")));
         return list;
     }
 
@@ -1551,8 +1575,9 @@ public sealed partial class MainWindow : Window
             }
             else if (choice.External >= 0 && choice.External < _externalSubs.Count)
             {
-                s.Add("File", _externalSubs[choice.External].Name).Add("Read by", "DV Player");
-                s.Add("Lines", _externalSubs[choice.External].Cues.Count.ToString("N0"));
+                var ext = _externalSubs[choice.External];
+                s.Add("File", ext.Name).Add("Format", ext.Format).Add("Read by", ext.IsImage ? "DV Player (pictures decoded when shown)" : "DV Player");
+                s.Add(ext.IsImage ? "Pictures" : "Lines", ext.Count.ToString("N0"));
             }
             s.Add("Drawn by", "DV Player, over the video").Add("Offset", Offset == 0 ? "none" : $"{Offset:+0.0;-0.0} s");
         }
@@ -1642,10 +1667,11 @@ public sealed partial class MainWindow : Window
         try
         {
             var files = (await e.DataView.GetStorageItemsAsync()).OfType<StorageFile>().Select(f => f.Path).ToList();
-            bool IsSub(string f) => SubtitleExtensions.Contains(Path.GetExtension(f).ToLowerInvariant());
+            bool IsSub(string f) => ExternalSubtitles.Extensions.Contains(Path.GetExtension(f).ToLowerInvariant());
             var media = files.FirstOrDefault(f => !IsSub(f));
             if (media != null) OpenMedia(media);
-            foreach (var sub in files.Where(IsSub)) AddExternalSubtitle(sub, select: true);
+            foreach (var sub in files.Where(IsSub).Select(ExternalSubtitles.Canonical).Distinct(StringComparer.OrdinalIgnoreCase))
+                AddExternalSubtitle(sub, select: true);
         }
         catch (Exception ex)
         {
