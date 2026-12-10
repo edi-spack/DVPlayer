@@ -133,6 +133,7 @@ internal sealed class Mp4File : IRemuxSource
     {
         long length = RandomAccess.GetLength(_file);
         byte[]? moov = null;
+        long firstMoof = -1;
         for (long p = 0; p + 8 <= length;)
         {
             var h = ReadAt(p, (int)Math.Min(16, length - p));
@@ -142,7 +143,11 @@ internal sealed class Mp4File : IRemuxSource
             if (size == 1 && h.Length >= 16) { size = (long)U64(h, 8); header = 16; }
             else if (size == 0) size = length - p;
             if (size < header) throw new InvalidDataException("broken MP4 box structure");
-            if (type == "moof") throw new NotSupportedException("fragmented MP4 is not supported");
+            if (type == "moof" && firstMoof < 0)
+            {
+                firstMoof = p;
+                if (moov != null) break; // fragments follow the header: read them only if the file is accepted
+            }
             if (type == "moov")
             {
                 if (size > 512 << 20) throw new NotSupportedException("MP4 header too large");
@@ -181,17 +186,17 @@ internal sealed class Mp4File : IRemuxSource
         Tracks.Clear();
         Tracks.AddRange(_tracks.Select(t => t.Info));
         if (accept != null && !accept(this)) return;
-        foreach (var t in _tracks.ToList())
+        var all = _tracks.Concat(_tracks.Where(t => t.Enhancement != null).Select(t => t.Enhancement!)).ToList();
+        foreach (var t in all) ParseSampleTables(moov, t.Stbl, t);
+        if (firstMoof >= 0) ReadFragments(moov, root, firstMoof, length, all);
+        foreach (var t in _tracks.Where(t => t.Sizes.Length == 0).ToList())
         {
-            ParseSampleTables(moov, t.Stbl, t);
-            if (t.Sizes.Length > 0) continue;
             _tracks.Remove(t);
             Tracks.Remove(t.Info);
         }
         foreach (var t in _tracks)
             if (t.Enhancement is { } el)
             {
-                ParseSampleTables(moov, el.Stbl, el);
                 t.EnhancementIndex = MatchSamples(t, el);
             }
         foreach (var t in _tracks)
@@ -501,6 +506,92 @@ internal sealed class Mp4File : IRemuxSource
         foreach (var t in _tracks)
             if (t.Sizes.Length > 0)
                 Duration = Math.Max(Duration, t.Pts(t.Sizes.Length - 1) + t.DurationUnits(t.Sizes.Length - 1));
+    }
+
+    /// <summary>
+    /// Fragmented MP4: appends each fragment's samples (moof: tfhd, tfdt, trun) to its track's tables, so the file
+    /// looks unfragmented to the rest of the reader. One read per fragment header.
+    /// </summary>
+    private void ReadFragments(byte[] moov, Box root, long position, long length, List<Track> tracks)
+    {
+        var byId = tracks.ToDictionary(t => t.Info.Number);
+        // defaults from mvex/trex: description index, duration, size, flags
+        var trex = new Dictionary<uint, (uint Duration, uint Size, uint Flags)>();
+        if (Find(moov, root, "mvex") is { } mvex)
+            foreach (var x in Children(moov, mvex.Start, mvex.End).Where(c => c.Type == "trex"))
+                trex[U32(moov, x.Start + 4)] = (U32(moov, x.Start + 12), U32(moov, x.Start + 16), U32(moov, x.Start + 20));
+        var lists = tracks.ToDictionary(t => t, t => (
+            Offsets: t.Offsets.ToList(), Sizes: t.Sizes.ToList(), Dts: t.Dts.ToList(),
+            Cts: (t.Cts ?? new int[t.Sizes.Length]).ToList(), Sync: t.Sync ?? Enumerable.Range(0, t.Sizes.Length).ToHashSet(),
+            Next: t.Dts.Length > 0 ? t.Dts[^1] + (t.Dts.Length > 1 ? t.Dts[^1] - t.Dts[^2] : 0) : 0L));
+        bool anyCts = tracks.Any(t => t.Cts != null);
+        int fragments = 0;
+
+        for (long p = position; p + 8 <= length;)
+        {
+            var h = ReadAt(p, (int)Math.Min(16, length - p));
+            long size = U32(h, 0);
+            if (size == 1 && h.Length >= 16) size = (long)U64(h, 8);
+            else if (size == 0) size = length - p;
+            if (size < 8) break;
+            if (Encoding.ASCII.GetString(h, 4, 4) == "moof" && size < 64 << 20)
+            {
+                fragments++;
+                var b = ReadAt(p, (int)size);
+                var moof = Children(b, 0, b.Length).First();
+                long previousEnd = p; // without a base offset, a traf's data follows the previous traf's
+                foreach (var traf in Children(b, moof.Start, moof.End).Where(c => c.Type == "traf"))
+                {
+                    if (Find(b, traf, "tfhd") is not { } tfhd) continue;
+                    uint flags = U32(b, tfhd.Start) & 0xFFFFFF;
+                    uint id = U32(b, tfhd.Start + 4);
+                    int q = tfhd.Start + 8;
+                    long baseOffset = (flags & 0x1) != 0 ? (long)U64(b, q) : (flags & 0x20000) != 0 ? p : previousEnd;
+                    if ((flags & 0x1) != 0) q += 8;
+                    if ((flags & 0x2) != 0) q += 4;
+                    var defaults = trex.GetValueOrDefault(id);
+                    uint defDuration = (flags & 0x8) != 0 ? U32(b, (q += 4) - 4) : defaults.Duration;
+                    uint defSize = (flags & 0x10) != 0 ? U32(b, (q += 4) - 4) : defaults.Size;
+                    uint defFlags = (flags & 0x20) != 0 ? U32(b, (q += 4) - 4) : defaults.Flags;
+                    if (!byId.TryGetValue(id, out var t)) continue;
+                    var l = lists[t];
+                    long time = l.Next;
+                    if (Find(b, traf, "tfdt") is { } tfdt) time = b[tfdt.Start] == 1 ? (long)U64(b, tfdt.Start + 4) : U32(b, tfdt.Start + 4);
+                    long dataPos = baseOffset;
+                    foreach (var trun in Children(b, traf.Start, traf.End).Where(c => c.Type == "trun"))
+                    {
+                        uint tf = U32(b, trun.Start) & 0xFFFFFF;
+                        uint count = U32(b, trun.Start + 4);
+                        int r = trun.Start + 8;
+                        if ((tf & 0x1) != 0) { dataPos = baseOffset + (int)U32(b, r); r += 4; }
+                        uint? firstFlags = null;
+                        if ((tf & 0x4) != 0) { firstFlags = U32(b, r); r += 4; }
+                        for (uint i = 0; i < count && r <= trun.End; i++)
+                        {
+                            uint duration = (tf & 0x100) != 0 ? U32(b, (r += 4) - 4) : defDuration;
+                            uint sampleSize = (tf & 0x200) != 0 ? U32(b, (r += 4) - 4) : defSize;
+                            uint sampleFlags = (tf & 0x400) != 0 ? U32(b, (r += 4) - 4) : i == 0 && firstFlags != null ? firstFlags.Value : defFlags;
+                            int cts = (tf & 0x800) != 0 ? (int)U32(b, (r += 4) - 4) : 0;
+                            if ((tf & 0x800) != 0) anyCts = true;
+                            if ((sampleFlags & 0x10000) == 0) l.Sync.Add(l.Sizes.Count); // not sample_is_non_sync_sample
+                            l.Offsets.Add(dataPos); l.Sizes.Add((int)sampleSize); l.Dts.Add(time); l.Cts.Add(cts);
+                            dataPos += sampleSize;
+                            time += duration;
+                        }
+                        previousEnd = dataPos;
+                    }
+                    lists[t] = l with { Next = time };
+                }
+            }
+            p += size;
+        }
+        foreach (var (t, l) in lists)
+        {
+            t.Offsets = l.Offsets.ToArray(); t.Sizes = l.Sizes.ToArray(); t.Dts = l.Dts.ToArray();
+            t.Cts = anyCts ? l.Cts.ToArray() : null;
+            t.Sync = l.Sync.Count == t.Sizes.Length ? null : l.Sync;
+        }
+        AppLog.Write($"mp4: fragmented, {fragments} fragments; {string.Join(", ", tracks.Select(t => $"track #{t.Info.Number} {t.Sizes.Length} samples"))}");
     }
 
     /// <summary>

@@ -89,9 +89,12 @@ libdovi, and the MP4 gets a profile 8.1 `dvvC` record (HDR10-compatible). Window
   the enhancement layer in the base layer's track (as ffmpeg and most tools write it), or in a track of its own
   (`dvhe` / `dvh1` with `tref/vdep`, Dolby's dual-track layout). In the dual-track layout the RPUs are in the
   enhancement layer track: each one is moved into the base layer frame with the same decode time, then converted,
-  and the enhancement layer track is left out. Fragmented MP4 files play directly, as HDR10.
+  and the enhancement layer track is left out. Fragmented MP4 files (a header, then many small `moof` + `mdat`
+  pieces, as written for streaming or by some recorders) work too: when the file is profile 7, each fragment's
+  header is read once at open (one small read per fragment); other fragmented files play directly as before.
 - Dual-track was tested with a file made from the profile 7 sample in Dolby's layout (no real one was available):
-  the base layer comes through unchanged and the RPUs are identical to dovi_tool's conversion.
+  the base layer comes through unchanged and the RPUs are identical to dovi_tool's conversion. Fragmented versions
+  of both layouts (written by ffmpeg) give the same results.
 - `DVPLAYER_DV_P7=keep` turns the conversion off.
 
 ## Audio conversion
