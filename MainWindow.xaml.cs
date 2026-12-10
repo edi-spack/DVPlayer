@@ -140,7 +140,6 @@ public sealed partial class MainWindow : Window
         Activated += (_, e) =>
         {
             _windowActive = e.WindowActivationState != WindowActivationState.Deactivated;
-            if (_cursorHook == null) HookCursorMessages(); // the child windows exist by now
         };
         Closed += OnClosed;
         Root.Loaded += (_, _) =>
@@ -999,7 +998,7 @@ public sealed partial class MainWindow : Window
         if (NativeMethods.GetCursorPos(out var cursor) && (cursor.X != _lastCursorPos.X || cursor.Y != _lastCursorPos.Y))
         {
             _lastCursorPos = cursor;
-            if (_windowActive && PointerOverWindow(cursor)) OnUserActivity();
+            if (_windowActive && PointerOverContent(cursor)) OnUserActivity();
         }
 
         if (_fullscreen && _windowActive) UpdateTopBar(cursor);
@@ -1016,7 +1015,7 @@ public sealed partial class MainWindow : Window
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
             {
                 await Task.Delay(220);
-                if (Bar.Visibility != Visibility.Visible && _windowActive && NativeMethods.GetCursorPos(out var c) && PointerOverWindow(c))
+                if (Bar.Visibility != Visibility.Visible && _windowActive && NativeMethods.GetCursorPos(out var c) && PointerOverContent(c))
                     SetCursorVisible(false);
             });
         }
@@ -1061,59 +1060,71 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Windows hides the pointer while its show counter is below zero; calls elsewhere (or a mismatch) can leave the
-    /// counter off by one, so this counts until the pointer really is hidden or shown.
+    /// WinUI sets the pointer over its content itself (classic ShowCursor / SetCursor calls are overridden), so the
+    /// pointer is hidden the WinUI way: the content's cursor becomes a fully transparent one. The system title bar is
+    /// not WinUI content, so the pointer stays visible there.
     /// </summary>
     private void SetCursorVisible(bool visible)
     {
         if (visible == !_cursorHidden) return;
         _cursorHidden = !visible;
-        int count = 0;
-        for (int i = 0; i < 16; i++)
+        try
         {
-            count = NativeMethods.ShowCursor(visible);
-            if (visible ? count >= 0 : count < 0) break;
+            ProtectedCursorProperty.SetValue(Root, visible ? null : (_blankCursor ??= CreateBlankCursor()));
+            AppLog.Write($"pointer {(visible ? "shown" : "hidden")}");
         }
-        // The counter only decides what Windows draws the next time it sets the pointer (when the mouse moves);
-        // take it off the screen now.
-        if (!visible) NativeMethods.SetCursor(IntPtr.Zero);
-        AppLog.Write($"pointer {(visible ? "shown" : "hidden")} (counter {count})");
+        catch (Exception ex)
+        {
+            AppLog.Write($"pointer could not be {(visible ? "shown" : "hidden")}: {ex.Message}");
+        }
     }
 
-    private bool PointerOverWindow(NativeMethods.POINT p)
+    private Microsoft.UI.Input.InputCursor? _blankCursor;
+
+    private static readonly System.Reflection.PropertyInfo ProtectedCursorProperty =
+        typeof(UIElement).GetProperty("ProtectedCursor", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+    private delegate int CreateFromHCursorFn(IntPtr self, IntPtr cursor, out IntPtr result);
+
+    /// <summary>A 32×32 cursor with every pixel transparent, wrapped for WinUI (IInputCursorStaticsInterop).</summary>
+    private static Microsoft.UI.Input.InputCursor CreateBlankCursor()
     {
-        var pos = AppWindow.Position;
-        var size = AppWindow.Size;
-        return p.X >= pos.X && p.X < pos.X + size.Width && p.Y >= pos.Y && p.Y < pos.Y + size.Height;
+        var and = Enumerable.Repeat((byte)0xFF, 32 * 32 / 8).ToArray(); // keep the screen
+        var xor = new byte[32 * 32 / 8];                                 // change nothing
+        IntPtr hcursor = NativeMethods.CreateCursor(NativeMethods.GetModuleHandle(null), 0, 0, 32, 32, and, xor);
+        if (hcursor == IntPtr.Zero) throw new InvalidOperationException("CreateCursor failed");
+        var statics = WinRT.ActivationFactory.Get("Microsoft.UI.Input.InputCursor", new Guid("ac6f5065-90c4-46ce-beb7-05e138e54117"));
+        IntPtr self = statics.ThisPtr;
+        IntPtr method = Marshal.ReadIntPtr(Marshal.ReadIntPtr(self), 6 * IntPtr.Size); // after IUnknown and IInspectable
+        var create = Marshal.GetDelegateForFunctionPointer<CreateFromHCursorFn>(method);
+        Marshal.ThrowExceptionForHR(create(self, hcursor, out IntPtr result));
+        try { return Microsoft.UI.Input.InputCursor.FromAbi(result); }
+        finally { Marshal.Release(result); }
+    }
+
+    /// <summary>
+    /// True if the pointer is over the window's content (the video and the control bar), not over the system title bar
+    /// or the fullscreen title bar.
+    /// </summary>
+    private bool PointerOverContent(NativeMethods.POINT p)
+    {
+        var client = p;
+        NativeMethods.ScreenToClient(_hwnd, ref client);
+        NativeMethods.GetClientRect(_hwnd, out var rect);
+        if (client.X < 0 || client.Y < 0 || client.X >= rect.Right || client.Y >= rect.Bottom) return false;
+        if (TopBar.Visibility == Visibility.Visible && Root.XamlRoot != null && client.Y < TopBar.ActualHeight * Root.XamlRoot.RasterizationScale) return false;
+        return true;
     }
 
     /// <summary>True if the pointer rests on the visible control bar (it stays while the pointer is on it).</summary>
     private bool PointerOverBar(NativeMethods.POINT p)
     {
-        if (Bar.Visibility != Visibility.Visible || Root.XamlRoot == null || !PointerOverWindow(p)) return false;
+        if (Bar.Visibility != Visibility.Visible || Root.XamlRoot == null || !PointerOverContent(p)) return false;
         double scale = Root.XamlRoot.RasterizationScale;
-        var client = new NativeMethods.POINT { X = p.X, Y = p.Y };
+        var client = p;
         NativeMethods.ScreenToClient(_hwnd, ref client);
         var top = Bar.TransformToVisual(Root).TransformPoint(new Windows.Foundation.Point(0, 0));
         return client.Y / scale >= top.Y;
-    }
-
-    // WinUI sets the pointer when Windows asks (WM_SETCURSOR) on every move; while hidden, the answer is "none".
-    private NativeMethods.SubclassProc? _cursorHook;
-
-    private void HookCursorMessages()
-    {
-        _cursorHook = (hwnd, msg, wParam, lParam, id, data) =>
-        {
-            if (msg == 0x0020 /* WM_SETCURSOR */ && _cursorHidden && (lParam.ToInt64() & 0xFFFF) == 1 /* HTCLIENT */)
-            {
-                NativeMethods.SetCursor(IntPtr.Zero);
-                return (IntPtr)1;
-            }
-            return NativeMethods.DefSubclassProc(hwnd, msg, wParam, lParam);
-        };
-        NativeMethods.SetWindowSubclass(_hwnd, _cursorHook, (UIntPtr)1, IntPtr.Zero);
-        NativeMethods.EnumChildWindows(_hwnd, (h, _) => { NativeMethods.SetWindowSubclass(h, _cursorHook, (UIntPtr)1, IntPtr.Zero); return true; }, IntPtr.Zero);
     }
 
     private void SetWindowTransitions(bool on)
@@ -1667,12 +1678,10 @@ internal static partial class NativeMethods
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
-    [DllImport("user32.dll")] public static extern IntPtr SetCursor(IntPtr cursor);
-    public delegate IntPtr SubclassProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, UIntPtr id, IntPtr data);
-    [DllImport("comctl32.dll")] public static extern bool SetWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr id, IntPtr data);
-    [DllImport("comctl32.dll")] public static extern IntPtr DefSubclassProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
-    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr param);
-    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr param);
+    public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern IntPtr CreateCursor(IntPtr instance, int hotX, int hotY, int width, int height, byte[] andMask, byte[] xorMask);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string? name);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
     [DllImport("user32.dll")] public static extern int ShowCursor(bool show);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
