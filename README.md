@@ -17,7 +17,7 @@ runtimes, the app's UI resources and the `ffmpeg` and `dovi` folders), so it run
 
 ## Installer
 `build-installer.cmd` builds the player and packs it with [Velopack](https://velopack.io) (MIT) into
-`releases\DVPlayerApp-win-Setup.exe` (about 120 MB); `releases\DVPlayerApp-win-Portable.zip` is the same without installing.
+`releases\DVPlayerApp-win-Setup.exe` (79 MB with the small FFmpeg, 118 MB with the full one); `releases\DVPlayerApp-win-Portable.zip` is the same without installing.
 Setup installs for the current user, without an admin prompt, into `%LocalAppData%\DVPlayerApp`, adds Start menu and
 desktop shortcuts, and adds DV Player to "Open with" and to Settings > Apps > Default apps for .mkv, .mp4, .m4v, .mov,
 .ts and .m2ts (it never makes itself the default player). Uninstall it from Settings > Apps; that removes those entries
@@ -28,10 +28,15 @@ For a new version, raise `<Version>` in `DVPlayer.csproj` and run `build-install
 folder: Velopack then also makes a small delta package. The player doesn't check for updates yet; Velopack's
 `UpdateManager` can do that once the `releases` folder is hosted somewhere (GitHub Releases or any web folder).
 
-`get-ffmpeg.cmd` downloads FFmpeg 8.1 (LGPL build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds))
-once into `ffmpeg\` and keeps `avcodec-62.dll`, `avutil-60.dll`, `swresample-6.dll` (about 95 MB) and FFmpeg's
-licence. `get-libdovi.cmd` downloads libdovi 3.4.0 (`dovi.dll`, 0.5 MB, from
-[quietvoid/dovi_tool](https://github.com/quietvoid/dovi_tool)) into `dovi\`. Neither is in the repository. Without
+`build-ffmpeg.cmd` builds a small FFmpeg 8.1.4 into `ffmpeg\` (2.3 MB instead of about 95 MB, which makes the
+installer 79 MB instead of 118 MB). It contains only what the audio converter uses: the DTS, TrueHD and MLP
+decoders, the FLAC, AAC and AC-3 encoders, and the resampler. It needs Docker Desktop and compiles in a throwaway Linux
+container (`build-ffmpeg.sh`); `ffmpeg\BUILD.txt` records the version and configure options. Without Docker,
+`get-ffmpeg.cmd` (which `build.cmd` calls when `ffmpeg\` is empty) downloads the full FFmpeg 8.1 LGPL build from
+[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) and keeps `avcodec-62.dll`, `avutil-60.dll` and
+`swresample-6.dll`; it works the same. Both builds give bit-identical FLAC and AC-3; AAC differs in its noise-filled
+bands only, at the same quality. `get-libdovi.cmd` downloads libdovi 3.4.0 (`dovi.dll`, 0.5 MB, from
+[quietvoid/dovi_tool](https://github.com/quietvoid/dovi_tool)) into `dovi\`. Neither library is in the repository. Without
 FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi, Dolby Vision profile 7 plays as HDR10.
 
 The app icon (`Assets\DVPlayer.ico`) is drawn by `Assets\make-icon.ps1`; run it again after changing the design.
@@ -193,7 +198,8 @@ The ⓘ button (or I) opens three columns:
 - Other audio codecs Windows can't decode show as "(unsupported)".
 
 ## Licence
-DV Player is MIT-licensed. libdovi (`dovi\dovi.dll`) is MIT-licensed too (licence in `dovi\LICENSE.txt`). The FFmpeg DLLs that `get-ffmpeg.cmd` downloads are separate libraries under the
-LGPL (version 3 for this build; the licence is copied to `ffmpeg\LICENSE.txt`), loaded at run time and replaceable
-by any compatible FFmpeg 8.1 build. DTS and Dolby hold patents on their formats; check what applies before
+DV Player is MIT-licensed. libdovi (`dovi\dovi.dll`) is MIT-licensed too (licence in `dovi\LICENSE.txt`). The FFmpeg DLLs are separate libraries under the
+LGPL (version 2.1 or later for the `build-ffmpeg.cmd` build, version 3 for the downloaded one; the licence is copied to
+`ffmpeg\LICENSE.txt`), loaded at run time and replaceable by any compatible FFmpeg 8.1 build. The source code is
+FFmpeg's release from https://ffmpeg.org/releases/, built unchanged with the options in `ffmpeg\BUILD.txt`. DTS and Dolby hold patents on their formats; check what applies before
 distributing builds that include the FFmpeg DLLs.

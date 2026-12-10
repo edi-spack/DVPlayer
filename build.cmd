@@ -11,7 +11,7 @@ rem Start from an empty folder, so no file from an older build stays behind.
 if exist publish rmdir /s /q publish
 if exist publish (echo Close DV Player first: publish\ is in use. & pause & exit /b 1)
 dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 -o publish
-if errorlevel 1 (echo Build failed & pause & exit /b 1)
+if %errorlevel% neq 0 (echo Build failed & pause & exit /b 1)
 echo.
 echo Done: %~dp0publish\DVPlayer.exe
 pause

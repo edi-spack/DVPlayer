@@ -26,7 +26,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <Version>2.0.0</Version>
+    <Version>2.0.1</Version>
     <Product>DV Player</Product>
     <Copyright>MIT License</Copyright>
   </PropertyGroup>
@@ -42,7 +42,7 @@
   </ItemGroup>
   <!-- FFmpeg (LGPL), used only to convert audio Windows can't decode; get-ffmpeg.cmd downloads it. -->
   <ItemGroup>
-    <None Include="ffmpeg\*.dll;ffmpeg\LICENSE.txt" Link="ffmpeg\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="ffmpeg\*.dll;ffmpeg\LICENSE.txt;ffmpeg\BUILD.txt" Link="ffmpeg\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- libdovi (MIT), converts Dolby Vision profile 7 metadata to 8.1; get-libdovi.cmd downloads it. -->
     <None Include="dovi\dovi.dll;dovi\LICENSE.txt" Link="dovi\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

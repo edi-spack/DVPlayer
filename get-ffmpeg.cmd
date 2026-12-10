@@ -1,6 +1,7 @@
 @echo off
 rem Downloads the FFmpeg DLLs DV Player uses to convert audio Windows can't decode (DTS, TrueHD) into .\ffmpeg.
 rem LGPL build from https://github.com/BtbN/FFmpeg-Builds (FFmpeg 8.1); only avcodec, avutil and swresample are kept.
+rem build-ffmpeg.cmd makes a much smaller FFmpeg with only the codecs the player uses (needs Docker).
 setlocal
 set "URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
 if exist "%~dp0ffmpeg\avcodec-62.dll" (echo FFmpeg is already in %~dp0ffmpeg & exit /b 0)
