@@ -8,6 +8,8 @@ namespace DVPlayer.Remux;
 ///   DVPlayer.exe --remux input.mkv output.mp4      writes the virtual MP4 DV Player builds from an MKV
 ///   DVPlayer.exe --verify input.mkv [reads]       checks that random, concurrent reads match a sequential read
 ///                                                  (result in input.mkv.verify.log)
+///   DVPlayer.exe --probe input result.txt          what the status line's "File:" part reads from the file
+///                                                  (Dolby Vision record); only reads the file
 ///   DVPlayer.exe --mf-transcode input.mkv out.mp4  lets Windows' media pipeline read that MP4 and transcode it,
 ///                                                  to check how Windows interprets it
 /// </summary>
@@ -18,6 +20,15 @@ internal static class RemuxTool
         string log;
         try
         {
+            if (mode == "--probe")
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var dv = DolbyVisionProbe.Probe(input);
+                File.WriteAllText(output, $"{dv?.Describe() ?? "no Dolby Vision metadata"}" +
+                    (dv != null ? $" (profile {dv.Profile}, level {dv.Level}, compatibility {dv.Compatibility}, base layer: {dv.BaseLayer})" : "") +
+                    $"; {watch.ElapsedMilliseconds} ms\n");
+                return;
+            }
             if (mode == "--mf-transcode" && !input.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase))
             {
                 // Any other file: let Windows read it directly (to test what its readers accept).

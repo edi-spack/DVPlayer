@@ -37,6 +37,9 @@ internal static class DolbyVisionProbe
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            // MP4: the record is in the header ("moov"), which may be anywhere and larger than the chunks scanned below.
+            if (FindMoov(fs) is var (moovStart, moovSize))
+                return Scan(ReadChunk(fs, moovStart, (int)moovSize));
             var head = ReadChunk(fs, 0, (int)Math.Min(ScanBytes, fs.Length));
             var r = Scan(head);
             if (r != null || fs.Length <= ScanBytes) return r;
@@ -48,6 +51,26 @@ internal static class DolbyVisionProbe
         {
             return null;
         }
+    }
+
+    /// <summary>Position and size of an MP4 file's moov box (by walking the top-level boxes), or null.</summary>
+    private static (long, long)? FindMoov(FileStream fs)
+    {
+        if (ReadChunk(fs, 0, 8) is not { Length: 8 } first || first[4] != 'f' || first[5] != 't' || first[6] != 'y' || first[7] != 'p') return null;
+        for (long p = 0; p + 8 <= fs.Length;)
+        {
+            var h = ReadChunk(fs, p, 16);
+            if (h.Length < 8) return null;
+            long size = (uint)(h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]);
+            int header = 8;
+            if (size == 1) { size = (long)System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(h.AsSpan(8)); header = 16; }
+            else if (size == 0) size = fs.Length - p;
+            if (size < header) return null;
+            if (h[4] == 'm' && h[5] == 'o' && h[6] == 'o' && h[7] == 'v')
+                return size <= 256 << 20 ? (p, Math.Min(size, fs.Length - p)) : null;
+            p += size;
+        }
+        return null;
     }
 
     private static byte[] ReadChunk(FileStream fs, long offset, int count)

@@ -74,7 +74,8 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
   `output.mp4.log`); `DVPlayer.exe --mf-transcode input.mkv output.mp4` lets Windows' media pipeline read it and
   transcode it to H.264; `DVPlayer.exe --verify input.mkv 4000` reads the virtual MP4 in random pieces from several
   threads and checks that the bytes always match (result in `input.mkv.verify.log`). `--remux` also saves the
-  image subtitles it finds as PNG files next to the output.
+  image subtitles it finds as PNG files next to the output. `DVPlayer.exe --probe input result.txt` writes what the
+  status line's "File:" part reads (the Dolby Vision record) without playing anything.
 
 ## Dolby Vision profile 7
 Profile 7 (UHD Blu-ray) has an HDR10 base layer plus an enhancement layer that a dual-layer decoder combines with it.
