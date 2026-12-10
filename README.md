@@ -21,6 +21,8 @@ licence. `get-libdovi.cmd` downloads libdovi 3.4.0 (`dovi.dll`, 0.5 MB, from
 [quietvoid/dovi_tool](https://github.com/quietvoid/dovi_tool)) into `dovi\`. Neither is in the repository. Without
 FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi, Dolby Vision profile 7 plays as HDR10.
 
+The app icon (`Assets\DVPlayer.ico`) is drawn by `Assets\make-icon.ps1`; run it again after changing the design.
+
 ## Controls
 | Action | Mouse | Keyboard |
 |---|---|---|
