@@ -85,9 +85,13 @@ libdovi, and the MP4 gets a profile 8.1 `dvvC` record (HDR10-compatible). Window
 - Tested with a 60 s profile 7 MEL sample (4K, TrueHD Atmos): the video stream is byte-identical to dovi_tool's
   conversion, and Windows reports Dolby Vision active.
 - MP4 files: other MP4 files still play directly; a profile 7 MP4 goes through the same in-memory remuxer as MKV files
-  (so its DTS / TrueHD audio is converted too, and its text subtitles are drawn by DV Player). Supported: the
-  enhancement layer in the same track as the base layer (as ffmpeg and most tools write it), non-fragmented files.
-  Profile 7 with the enhancement layer in a second track, and fragmented MP4, play directly as HDR10.
+  (so its DTS / TrueHD audio is converted too, and its text subtitles are drawn by DV Player). Both MP4 layouts work:
+  the enhancement layer in the base layer's track (as ffmpeg and most tools write it), or in a track of its own
+  (`dvhe` / `dvh1` with `tref/vdep`, Dolby's dual-track layout). In the dual-track layout the RPUs are in the
+  enhancement layer track: each one is moved into the base layer frame with the same decode time, then converted,
+  and the enhancement layer track is left out. Fragmented MP4 files play directly, as HDR10.
+- Dual-track was tested with a file made from the profile 7 sample in Dolby's layout (no real one was available):
+  the base layer comes through unchanged and the RPUs are identical to dovi_tool's conversion.
 - `DVPLAYER_DV_P7=keep` turns the conversion off.
 
 ## Audio conversion

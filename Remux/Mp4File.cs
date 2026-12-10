@@ -27,6 +27,10 @@ internal sealed class Mp4File : IRemuxSource
         public long Delay;                            // edit list: empty edit before the media (units)
         public int[] ClusterStart = Array.Empty<int>(); // first sample of each cluster, plus the count
         public bool IsText;
+        public uint[] DependsOn = Array.Empty<uint>(); // tref 'vdep': the base layer of this enhancement layer track
+        public Track? Enhancement;                    // dual-track Dolby Vision: the enhancement layer (with the RPUs)
+        public int[]? EnhancementIndex;               // its sample for each of this track's samples, or -1
+        public int NalLengthSize => Info.CodecPrivate is { Length: > 21 } c ? (c[21] & 3) + 1 : 4;
         public Box Stbl;                              // the sample tables, in the moov box
 
         public long Pts(int i) => Delay + (Dts[i] + (Cts?[i] ?? 0) - Shift) * Unit / Timescale;
@@ -43,7 +47,10 @@ internal sealed class Mp4File : IRemuxSource
     public List<MkvTrack> Tracks { get; } = new();
     public List<MkvCluster> Clusters { get; } = new();
     public List<(long Time, long ClusterOffset)> Cues { get; } = new();
-    /// <summary>True if the enhancement layer (and RPU) of a Dolby Vision profile 7 file is in a separate track.</summary>
+    /// <summary>
+    /// True if the file's Dolby Vision enhancement layer (with the RPUs) is in a track of its own. Its RPUs are then
+    /// moved into the base layer's frames, and the enhancement layer track is left out.
+    /// </summary>
     public bool DualTrackDolbyVision { get; private set; }
 
     private Mp4File(string path)
@@ -154,6 +161,21 @@ internal sealed class Mp4File : IRemuxSource
                 _tracks.Add(t);
                 Tracks.Add(t.Info);
             }
+        // Dual-track Dolby Vision: the enhancement layer track depends on the base layer track and carries the
+        // Dolby Vision configuration and the RPUs.
+        foreach (var el in _tracks.Where(t => t.Info.Type == MkvTrack.Video && t.DependsOn.Length > 0).ToList())
+        {
+            var bl = _tracks.FirstOrDefault(t => t != el && t.Info.Number == el.DependsOn[0] && t.Info.Type == MkvTrack.Video);
+            if (bl == null) continue;
+            bl.Enhancement = el;
+            if (bl.Info.DvConfig == null && el.Info.DvConfig != null)
+            {
+                bl.Info.DvConfig = el.Info.DvConfig;
+                bl.Info.DvConfigType = el.Info.DvConfigType;
+            }
+            _tracks.Remove(el);
+            DualTrackDolbyVision = true;
+        }
         // Main video first: the remuxer uses the first video track.
         _tracks.Sort((a, b) => (a.Info.Type == MkvTrack.Video ? 0 : 1).CompareTo(b.Info.Type == MkvTrack.Video ? 0 : 1));
         Tracks.Clear();
@@ -166,6 +188,12 @@ internal sealed class Mp4File : IRemuxSource
             _tracks.Remove(t);
             Tracks.Remove(t.Info);
         }
+        foreach (var t in _tracks)
+            if (t.Enhancement is { } el)
+            {
+                ParseSampleTables(moov, el.Stbl, el);
+                t.EnhancementIndex = MatchSamples(t, el);
+            }
         foreach (var t in _tracks)
             if (t.Info.Type == MkvTrack.Video && t.Dts.Length > 1)
                 t.Info.DefaultDurationNs = (ulong)((t.Dts[^1] - t.Dts[0]) * 1_000_000_000.0 / t.Timescale / (t.Dts.Length - 1));
@@ -205,7 +233,8 @@ internal sealed class Mp4File : IRemuxSource
                 info.Type = MkvTrack.Subtitle; info.CodecId = "S_TEXT/UTF8"; t.IsText = true; break;
             default: return null;
         }
-        if (Find(b, trak, "tref/vdep") != null) DualTrackDolbyVision = true; // the enhancement layer's track
+        if (Find(b, trak, "tref/vdep") is { } vdep)
+            t.DependsOn = Enumerable.Range(0, (vdep.End - vdep.Start) / 4).Select(i => U32(b, vdep.Start + 4 * i)).ToArray();
 
         ParseEditList(b, trak, t, movieTimescale);
         t.Stbl = stbl.Value;
@@ -474,6 +503,49 @@ internal sealed class Mp4File : IRemuxSource
                 Duration = Math.Max(Duration, t.Pts(t.Sizes.Length - 1) + t.DurationUnits(t.Sizes.Length - 1));
     }
 
+    /// <summary>
+    /// For each base layer sample, the enhancement layer sample with the same decode time (both tracks' first
+    /// samples taken as the same time, in case their edit lists differ), or -1.
+    /// </summary>
+    private static int[] MatchSamples(Track bl, Track el)
+    {
+        var index = new int[bl.Sizes.Length];
+        double tolerance = bl.Dts.Length > 1 ? 0.25 * (bl.Dts[^1] - bl.Dts[0]) / (bl.Dts.Length - 1) / bl.Timescale : 0.001;
+        double Bl(int i) => (bl.Dts[i] - bl.Dts[0]) / (double)bl.Timescale;
+        double El(int j) => (el.Dts[j] - (el.Dts.Length > 0 ? el.Dts[0] : 0)) / (double)el.Timescale;
+        int j = 0, matched = 0;
+        for (int i = 0; i < index.Length; i++)
+        {
+            while (j < el.Dts.Length && El(j) < Bl(i) - tolerance) j++;
+            index[i] = j < el.Dts.Length && Math.Abs(El(j) - Bl(i)) <= tolerance ? j : -1;
+            if (index[i] >= 0) matched++;
+        }
+        AppLog.Write($"mp4: Dolby Vision enhancement layer track #{el.Info.Number}: {matched} of {index.Length} frames matched");
+        return index;
+    }
+
+    /// <summary>The base layer frame with the enhancement layer sample's RPU NAL unit(s) appended.</summary>
+    private static byte[] WithRpu(Track bl, byte[] buf, int off, int len, byte[] elBuf, int elOff, int elLen)
+    {
+        var output = new MemoryStream(len + 1024);
+        output.Write(buf, off, len);
+        int elSize = bl.Enhancement!.NalLengthSize, size = bl.NalLengthSize;
+        for (int p = elOff, end = elOff + elLen; p + elSize <= end;)
+        {
+            int n = 0;
+            for (int k = 0; k < elSize; k++) n = (n << 8) | elBuf[p + k];
+            int nal = p + elSize;
+            if (n <= 0 || nal + n > end) break;
+            if (((elBuf[nal] >> 1) & 63) == 62)
+            {
+                for (int k = size - 1; k >= 0; k--) output.WriteByte((byte)(n >> (8 * k)));
+                output.Write(elBuf, nal, n);
+            }
+            p = nal + n;
+        }
+        return output.ToArray();
+    }
+
     // ---------------------------------------------------------------- cluster contents
 
     public List<MkvFrame> ReadFrames(int clusterIndex)
@@ -482,7 +554,10 @@ internal sealed class Mp4File : IRemuxSource
         var samples = new List<(Track T, int I)>();
         foreach (var t in _tracks)
             for (int i = t.ClusterStart[clusterIndex]; i < t.ClusterStart[clusterIndex + 1]; i++) samples.Add((t, i));
-        var byOffset = samples.OrderBy(s => s.T.Offsets[s.I]).ToList();
+        var reads = new List<(Track T, int I)>(samples);
+        foreach (var (t, i) in samples)
+            if (t.EnhancementIndex is { } ei && ei[i] >= 0) reads.Add((t.Enhancement!, ei[i]));
+        var byOffset = reads.OrderBy(s => s.T.Offsets[s.I]).ToList();
         var data = new Dictionary<(Track, int), (byte[] Buf, int Off)>();
         for (int a = 0; a < byOffset.Count;)
         {
@@ -512,6 +587,13 @@ internal sealed class Mp4File : IRemuxSource
                 if (textLength == 0) continue;
                 off += 2;
                 len = textLength;
+            }
+            if (t.EnhancementIndex is { } ei && ei[i] >= 0)
+            {
+                var (elBuf, elOff) = data[(t.Enhancement!, ei[i])];
+                buf = WithRpu(t, buf, off, len, elBuf, elOff, t.Enhancement!.Sizes[ei[i]]);
+                off = 0;
+                len = buf.Length;
             }
             frames.Add(new MkvFrame(t.Info.Number, t.Pts(i), t.Sync == null || t.Sync.Contains(i), buf, off, len, t.DurationUnits(i), 0));
         }

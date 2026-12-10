@@ -101,8 +101,6 @@ internal sealed class MkvToMp4Stream : Stream
                 var mp4 = Mp4File.Open(path, Profile7);
                 mkv = mp4;
                 if (!Profile7(mp4)) throw new NotSupportedException("not Dolby Vision profile 7, so Windows plays it directly");
-                if (mp4.DualTrackDolbyVision)
-                    throw new NotSupportedException("Dolby Vision profile 7 in two tracks (base and enhancement layer) is not supported");
                 if (Environment.GetEnvironmentVariable("DVPLAYER_DV_P7") == "keep" || !DolbyVisionConverter.Available)
                     throw new NotSupportedException("profile 7 conversion is off or libdovi is missing");
             }
