@@ -137,7 +137,11 @@ public sealed partial class MainWindow : Window
         _timer.Interval = TimeSpan.FromMilliseconds(40);
         _timer.Tick += (_, _) => OnTick();
 
-        Activated += (_, e) => _windowActive = e.WindowActivationState != WindowActivationState.Deactivated;
+        Activated += (_, e) =>
+        {
+            _windowActive = e.WindowActivationState != WindowActivationState.Deactivated;
+            if (_cursorHook == null) HookCursorMessages(); // the child windows exist by now
+        };
         Closed += OnClosed;
         Root.Loaded += (_, _) =>
         {
@@ -1094,6 +1098,24 @@ public sealed partial class MainWindow : Window
         return client.Y / scale >= top.Y;
     }
 
+    // WinUI sets the pointer when Windows asks (WM_SETCURSOR) on every move; while hidden, the answer is "none".
+    private NativeMethods.SubclassProc? _cursorHook;
+
+    private void HookCursorMessages()
+    {
+        _cursorHook = (hwnd, msg, wParam, lParam, id, data) =>
+        {
+            if (msg == 0x0020 /* WM_SETCURSOR */ && _cursorHidden && (lParam.ToInt64() & 0xFFFF) == 1 /* HTCLIENT */)
+            {
+                NativeMethods.SetCursor(IntPtr.Zero);
+                return (IntPtr)1;
+            }
+            return NativeMethods.DefSubclassProc(hwnd, msg, wParam, lParam);
+        };
+        NativeMethods.SetWindowSubclass(_hwnd, _cursorHook, (UIntPtr)1, IntPtr.Zero);
+        NativeMethods.EnumChildWindows(_hwnd, (h, _) => { NativeMethods.SetWindowSubclass(h, _cursorHook, (UIntPtr)1, IntPtr.Zero); return true; }, IntPtr.Zero);
+    }
+
     private void SetWindowTransitions(bool on)
     {
         int disabled = on ? 0 : 1;
@@ -1646,6 +1668,11 @@ internal static partial class NativeMethods
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
     [DllImport("user32.dll")] public static extern IntPtr SetCursor(IntPtr cursor);
+    public delegate IntPtr SubclassProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, UIntPtr id, IntPtr data);
+    [DllImport("comctl32.dll")] public static extern bool SetWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr id, IntPtr data);
+    [DllImport("comctl32.dll")] public static extern IntPtr DefSubclassProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr param);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
     [DllImport("user32.dll")] public static extern int ShowCursor(bool show);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
