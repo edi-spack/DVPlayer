@@ -1597,7 +1597,32 @@ public sealed partial class MainWindow : Window
     // The ComboBox focuses itself after closing; move focus afterwards so the shortcut keys work again.
     private void OnDropDownClosed(object? sender, object e) =>
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
-    private void OnVideoDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => ToggleFullscreen();
+    /// <summary>
+    /// A click on the picture plays / pauses at once. A double-click (fullscreen) starts with a click, so its toggle is
+    /// undone when the second click arrives.
+    /// </summary>
+    private DateTime _lastVideoTap;
+
+    private void OnVideoTapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (_item == null || e.OriginalSource is Button || IsInside<Button>(e.OriginalSource as DependencyObject)) return;
+        TogglePlay();
+        _lastVideoTap = DateTime.UtcNow;
+        FocusVideo();
+    }
+
+    private void OnVideoDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (_item != null && (DateTime.UtcNow - _lastVideoTap).TotalMilliseconds < NativeMethods.GetDoubleClickTime() + 100) TogglePlay();
+        ToggleFullscreen();
+    }
+
+    private static bool IsInside<T>(DependencyObject? d) where T : DependencyObject
+    {
+        for (; d != null; d = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(d))
+            if (d is T) return true;
+        return false;
+    }
     private void OnOffsetChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
         if (_player != null) RenderSubtitles(); // also fires during InitializeComponent
@@ -1622,17 +1647,18 @@ public sealed partial class MainWindow : Window
         OnUserActivity();
         var focused = FocusManager.GetFocusedElement(Root.XamlRoot);
         // Typing in the offset box, or a dropdown open: leave keys alone. A focused, closed ComboBox keeps only
-        // its navigation keys (Space / arrows); the other shortcuts still work.
-        bool typing = focused is TextBox || AudioBox.IsDropDownOpen || ConvertBox.IsDropDownOpen || SubsBox.IsDropDownOpen;
+        // its arrow keys; the other shortcuts still work. Space plays / pauses unless a dropdown is open.
+        bool dropDownOpen = AudioBox.IsDropDownOpen || ConvertBox.IsDropDownOpen || SubsBox.IsDropDownOpen;
+        bool typing = focused is TextBox || dropDownOpen;
         bool comboFocused = focused is ComboBox or ComboBoxItem;
-        bool navKey = e.Key is VirtualKey.Space or VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down;
+        bool navKey = e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down;
         bool editing = typing || (comboFocused && navKey);
         bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
 
         bool handled = true;
         switch (e.Key)
         {
-            case VirtualKey.Space when !editing: TogglePlay(); break;
+            case VirtualKey.Space when !dropDownOpen: TogglePlay(); break;
             case VirtualKey.Left when !editing: Skip(-SkipStep); break;
             case VirtualKey.Right when !editing: Skip(SkipStep); break;
             case VirtualKey.Up when !editing: VolumeSlider.Value = Math.Min(100, VolumeSlider.Value + 5); break;
@@ -1647,6 +1673,12 @@ public sealed partial class MainWindow : Window
             default: handled = false; break;
         }
         e.Handled = handled;
+    }
+
+    /// <summary>Space was taken on key down; keep its key up from a focused button (which would click it).</summary>
+    private void OnPreviewKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Space && !(AudioBox.IsDropDownOpen || ConvertBox.IsDropDownOpen || SubsBox.IsDropDownOpen)) e.Handled = true;
     }
 
     // ------------------------------------------------------------------ drag and drop
@@ -1702,6 +1734,7 @@ internal static partial class NativeMethods
     public struct POINT { public int X, Y; }
 
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
     public struct RECT { public int Left, Top, Right, Bottom; }

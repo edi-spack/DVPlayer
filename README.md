@@ -24,7 +24,7 @@ FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi
 ## Controls
 | Action | Mouse | Keyboard |
 |---|---|---|
-| Play / pause | ▶ button | Space |
+| Play / pause | ▶ button or click the video | Space (anywhere, unless a list is open) |
 | Back / forward 10 s | ↶ 10s / 10s ↷ | Left / Right |
 | Seek | click or drag the bar | |
 | Audio track | "Audio" list | |

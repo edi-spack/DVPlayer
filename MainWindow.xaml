@@ -13,7 +13,8 @@
           AllowDrop="True"
           DragOver="OnDragOver"
           Drop="OnDrop"
-          PreviewKeyDown="OnPreviewKeyDown">
+          PreviewKeyDown="OnPreviewKeyDown"
+          PreviewKeyUp="OnPreviewKeyUp">
         <Grid.RowDefinitions>
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
@@ -23,6 +24,7 @@
         <Grid x:Name="VideoArea"
               Grid.RowSpan="2"
               Background="Black"
+              Tapped="OnVideoTapped"
               DoubleTapped="OnVideoDoubleTapped"
               SizeChanged="OnVideoAreaSizeChanged">
             <MediaPlayerElement x:Name="Video"
