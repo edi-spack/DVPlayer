@@ -1,4 +1,4 @@
-# Draws DVPlayer.ico (16-256 px): a dark rounded tile with a play triangle in an HDR-like colour gradient.
+# Draws DVPlayer.ico (16-256 px) and DVPlayer.png (64 px): a dark rounded tile with a play triangle in an HDR-like colour gradient.
 # Run from this folder: powershell -ExecutionPolicy Bypass -File make-icon.ps1 [preview.png]
 param([string]$Preview)
 Add-Type -AssemblyName System.Drawing
@@ -73,6 +73,7 @@ $pngs = foreach ($s in $sizes) {
     $b = Draw $s; $ms = New-Object System.IO.MemoryStream
     $b.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     if ($Preview) { $b.Save("$Preview-$s.png") }
+    if ($s -eq 64) { $b.Save((Join-Path $PSScriptRoot 'DVPlayer.png')) } # shown in the fullscreen title bar
     $b.Dispose(); , $ms.ToArray()
 }
 

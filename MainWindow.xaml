@@ -96,8 +96,14 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
+            <Image x:Name="TopBarIcon"
+                   Width="16"
+                   Height="16"
+                   Margin="16,0,0,0"
+                   HorizontalAlignment="Left"
+                   VerticalAlignment="Center" />
             <TextBlock x:Name="TopBarTitle"
-                       Margin="16,0,16,0"
+                       Margin="44,0,16,0"
                        VerticalAlignment="Center"
                        Style="{ThemeResource CaptionTextBlockStyle}"
                        TextTrimming="CharacterEllipsis"

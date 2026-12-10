@@ -100,6 +100,8 @@ public sealed partial class MainWindow : Window
         AppWindow.TitleBar.PreferredTheme = TitleBarTheme.Dark; // match the app's dark theme
         string icon = Path.Combine(AppContext.BaseDirectory, "Assets", "DVPlayer.ico");
         if (File.Exists(icon)) AppWindow.SetIcon(icon); // title bar and taskbar
+        string iconPng = Path.Combine(AppContext.BaseDirectory, "Assets", "DVPlayer.png");
+        if (File.Exists(iconPng)) TopBarIcon.Source = new BitmapImage(new Uri(iconPng)); // fullscreen title bar
         var work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
         int w = Math.Min((int)(1280 * scale), work.Width), h = Math.Min((int)(800 * scale), work.Height);
         AppWindow.MoveAndResize(new RectInt32(work.X + (work.Width - w) / 2, work.Y + (work.Height - h) / 2, w, h));

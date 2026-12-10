@@ -31,7 +31,7 @@
   </ItemGroup>
   <ItemGroup>
     <!-- The window's title bar and taskbar icon. -->
-    <None Include="Assets\DVPlayer.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="Assets\DVPlayer.ico;Assets\DVPlayer.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Remove="Assets\make-icon.ps1" />
     <Content Remove="Assets\make-icon.ps1" />
   </ItemGroup>
