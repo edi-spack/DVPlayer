@@ -1,0 +1,144 @@
+using System.Runtime.InteropServices;
+
+namespace DVPlayer;
+
+/// <summary>
+/// Reads and switches Windows' "Use HDR" setting for one display, through the documented
+/// DisplayConfigGetDeviceInfo / DisplayConfigSetDeviceInfo advanced-colour calls (the same switch as in Settings).
+/// Reading is harmless; switching is a display mode change (the screen goes black for a moment), so DV Player only
+/// does it when the user asks, with playback paused.
+/// </summary>
+internal static class HdrDisplay
+{
+    /// <summary>Whether the display showing most of the window supports HDR and has it on; null if unknown.</summary>
+    public static (bool Supported, bool Enabled)? StateForWindow(IntPtr hwnd)
+    {
+        try
+        {
+            if (DeviceNameForWindow(hwnd) is not { } device || !FindTarget(device, out var adapter, out uint id)) return null;
+            var info = new AdvancedColorInfo { Header = Header(GET_ADVANCED_COLOR_INFO, Marshal.SizeOf<AdvancedColorInfo>(), adapter, id) };
+            if (DisplayConfigGetDeviceInfo(ref info) != 0) return null;
+            return ((info.Value & 1) != 0, (info.Value & 2) != 0);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"HDR state unknown: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Turns HDR on for the display showing most of the window. True if it is on afterwards.</summary>
+    public static bool EnableForWindow(IntPtr hwnd)
+    {
+        try
+        {
+            if (DeviceNameForWindow(hwnd) is not { } device || !FindTarget(device, out var adapter, out uint id)) return false;
+            var state = new SetAdvancedColorState { Header = Header(SET_ADVANCED_COLOR_STATE, Marshal.SizeOf<SetAdvancedColorState>(), adapter, id), Value = 1 };
+            int rc = DisplayConfigSetDeviceInfo(ref state);
+            AppLog.Write($"HDR on for {device}: rc={rc}");
+            return rc == 0 && StateForWindow(hwnd) is { Enabled: true };
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"HDR switch failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>The GDI device name of the monitor that shows most of the window.</summary>
+    private static string? DeviceNameForWindow(IntPtr hwnd)
+    {
+        var monitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+        var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
+        return monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info) ? info.Device : null;
+    }
+
+    private static bool FindTarget(string gdiDeviceName, out Luid adapter, out uint id)
+    {
+        adapter = default;
+        id = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out uint pathCount, out uint modeCount) != 0) return false;
+        var paths = new PathInfo[pathCount];
+        var modes = new ModeInfo[modeCount];
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero) != 0) return false;
+
+        for (int i = 0; i < pathCount; i++)
+        {
+            var name = new SourceDeviceName { Header = Header(GET_SOURCE_NAME, Marshal.SizeOf<SourceDeviceName>(), paths[i].SourceAdapter, paths[i].SourceId) };
+            if (DisplayConfigGetDeviceInfo(ref name) != 0) continue;
+            if (!string.Equals(name.ViewGdiDeviceName, gdiDeviceName, StringComparison.OrdinalIgnoreCase)) continue;
+            adapter = paths[i].TargetAdapter;
+            id = paths[i].TargetId;
+            return true;
+        }
+        return false;
+    }
+
+    // ---------------- interop ----------------
+
+    private const uint QDC_ONLY_ACTIVE_PATHS = 2;
+    private const int GET_SOURCE_NAME = 1, GET_ADVANCED_COLOR_INFO = 9, SET_ADVANCED_COLOR_STATE = 10;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Luid { public uint Low; public int High; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DeviceInfoHeader { public int Type; public int Size; public Luid Adapter; public uint Id; }
+
+    private static DeviceInfoHeader Header(int type, int size, Luid adapter, uint id) =>
+        new() { Type = type, Size = size, Adapter = adapter, Id = id };
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PathInfo // DISPLAYCONFIG_PATH_INFO, 72 bytes
+    {
+        public Luid SourceAdapter; public uint SourceId; public uint SourceModeIdx; public uint SourceFlags;
+        public Luid TargetAdapter; public uint TargetId; public uint TargetModeIdx; public uint OutputTechnology;
+        public uint Rotation; public uint Scaling; public uint RefreshNum; public uint RefreshDen;
+        public uint ScanLineOrdering; public int TargetAvailable; public uint TargetFlags;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Size = 64)]
+    private struct ModeInfo { public uint InfoType; public uint Id; public Luid Adapter; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SourceDeviceName
+    {
+        public DeviceInfoHeader Header;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string ViewGdiDeviceName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AdvancedColorInfo
+    {
+        public DeviceInfoHeader Header;
+        public uint Value; // bit 0 supported, bit 1 enabled
+        public uint ColorEncoding;
+        public uint BitsPerColorChannel;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SetAdvancedColorState
+    {
+        public DeviceInfoHeader Header;
+        public uint Value; // bit 0 enable
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct MonitorInfoEx
+    {
+        public int Size;
+        public int MonitorLeft, MonitorTop, MonitorRight, MonitorBottom;
+        public int WorkLeft, WorkTop, WorkRight, WorkBottom;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfoEx info);
+    [DllImport("user32.dll")] private static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+    [DllImport("user32.dll")] private static extern int QueryDisplayConfig(uint flags, ref uint pathCount, [Out] PathInfo[] paths, ref uint modeCount, [Out] ModeInfo[] modes, IntPtr topology);
+    [DllImport("user32.dll")] private static extern int DisplayConfigGetDeviceInfo(ref SourceDeviceName info);
+    [DllImport("user32.dll")] private static extern int DisplayConfigGetDeviceInfo(ref AdvancedColorInfo info);
+    [DllImport("user32.dll")] private static extern int DisplayConfigSetDeviceInfo(ref SetAdvancedColorState info);
+}

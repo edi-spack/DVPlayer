@@ -62,6 +62,8 @@ public sealed partial class MainWindow : Window
     private bool _cursorHidden;
     private bool _video10Bit;      // HEVC Main10: almost always HDR10 / HLG / Dolby Vision
     private bool _dialogOpen;
+    private string? _hdrKind;       // "HDR10 / HDR10+" or "HLG", from the video's transfer function
+    private bool _hdrOffered;       // the "HDR is off" dialog was considered for the current file
 
     // MKV files are remuxed to MP4 on the fly (see MkvToMp4Stream): Windows applies Dolby Vision only to MP4.
     private MkvToMp4Stream? _remux;
@@ -215,6 +217,7 @@ public sealed partial class MainWindow : Window
         try
         {
             _restore = restore;
+            if (restore == null) { _hdrOffered = false; _hdrKind = null; } // a reopen keeps what the user decided
             _player.Pause();
             _player.Source = null;
             _item = null;
@@ -256,6 +259,7 @@ public sealed partial class MainWindow : Window
                 _fileDv = t.IsCompletedSuccessfully ? t.Result : null;
                 _fileInfo = _fileDv?.Describe() ?? "no Dolby Vision metadata";
                 UpdateStatus();
+                OfferHdr();
             }));
 
             _player.Source = item;
@@ -408,6 +412,8 @@ public sealed partial class MainWindow : Window
             AppLog.Write($"video subtype={props.Subtype} ({fourcc}) {props.Width}x{props.Height} profile={props.ProfileId} decoder={status} " +
                 $"natural={_player.PlaybackSession.NaturalVideoWidth}x{_player.PlaybackSession.NaturalVideoHeight}");
             foreach (var kv in props.Properties) AppLog.Write($"  video attr {kv.Key} = {FormatValue(kv.Value)}");
+            if (props.Properties.TryGetValue(TransferFunctionAttribute, out var transfer) && transfer is uint tf)
+                _hdrKind = tf switch { 15 => "HDR10 / HDR10+", 16 => "HLG", _ => null }; // MFVideoTransFunc_2084, _HLG
             if (status != MediaDecoderStatus.FullySupported)
                 info += $", decoder: {status}";
         }
@@ -417,6 +423,7 @@ public sealed partial class MainWindow : Window
         }
         _videoInfo = info;
         UpdateStatus();
+        OfferHdr();
     }
 
     private void UpdateStatus()
@@ -1026,6 +1033,75 @@ public sealed partial class MainWindow : Window
         }
         AppLog.Write($"fullscreen={_fullscreen} size={AppWindow.Size.Width}x{AppWindow.Size.Height} dpi={NativeMethods.GetDpiForWindow(_hwnd)}");
         LayoutSubtitles();
+    }
+
+    // ------------------------------------------------------------------ HDR display
+
+    private static readonly Guid TransferFunctionAttribute = new("5fb0fce9-be5c-4935-a811-ec838f8eed93"); // MF_MT_TRANSFER_FUNCTION
+
+    /// <summary>
+    /// Once per opened file: if the video is HDR (Dolby Vision, HDR10, HDR10+, HLG) and the display it is on supports
+    /// HDR but has it off, say so and offer to turn it on. Called when the video format and the Dolby Vision probe are
+    /// known (whichever comes later decides).
+    /// </summary>
+    private async void OfferHdr()
+    {
+        if (_fileInfo.Length == 0 || _videoInfo.Length == 0) return; // wait for both the probe and the video format
+        string? kind = _fileDv != null ? "Dolby Vision" : _hdrKind;
+        if (_hdrOffered || kind == null || _dialogOpen || Root.XamlRoot == null) return;
+        var state = HdrDisplay.StateForWindow(_hwnd);
+        AppLog.Write($"HDR content: {kind}; display: {(state is { } st ? $"HDR supported={st.Supported} on={st.Enabled}" : "unknown")}");
+        if (state is not { Supported: true, Enabled: false }) return;
+        _hdrOffered = true;
+        _dialogOpen = true;
+        ContentDialogResult result;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "HDR is turned off",
+                Content = new TextBlock
+                {
+                    Text = $"This video is {kind}, but HDR is turned off for this display, so Windows shows it converted to SDR: " +
+                           "highlights and colours are muted.\n\nTurn HDR on to see it as intended. The screen goes black for a " +
+                           "moment while the display switches; playback pauses meanwhile. You can turn HDR off again in " +
+                           "Settings > System > Display.",
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                PrimaryButtonText = "Enable HDR",
+                CloseButtonText = "Dismiss",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = Root.XamlRoot,
+            };
+            result = await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"HDR dialog failed: {ex.Message}");
+            return;
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
+        AppLog.Write($"HDR dialog: {result}");
+        if (result == ContentDialogResult.Primary) await EnableHdrAsync();
+        FocusVideo();
+    }
+
+    /// <summary>Turns HDR on with playback paused (the display mode change is less of a strain on a still picture).</summary>
+    private async Task EnableHdrAsync()
+    {
+        bool playing = _player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing;
+        _player.Pause();
+        UpdatePlayButton();
+        await Task.Delay(300);
+        bool ok = await Task.Run(() => HdrDisplay.EnableForWindow(_hwnd));
+        await Task.Delay(1500); // let the display settle before the video moves again
+        if (playing) _player.Play();
+        UpdatePlayButton();
+        if (!ok)
+            await ShowMessageAsync("Could not turn HDR on", "Windows did not switch this display to HDR. You can turn it on in Settings > System > Display > Use HDR.");
     }
 
     // ------------------------------------------------------------------ control events

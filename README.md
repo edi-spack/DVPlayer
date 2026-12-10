@@ -45,9 +45,11 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
   loads the Dolby Vision plugin, and the picture is the same as for the file remuxed to MP4 by other tools.
 - The "Dolby Vision" logo at the start of playback is drawn by Windows' Dolby Vision component, not by the app,
   so it appears in DV Player too for DV MP4 files.
-- DV Player never changes Windows' "Use HDR" setting. (Earlier versions switched it on for fullscreen HDR video;
-  that display mode change blacked out the screen for a second and once froze the whole PC.) Turn HDR on in
-  Settings > Display for HDR output; with it off, Windows shows HDR and Dolby Vision video tone-mapped to SDR.
+- When an HDR video (Dolby Vision, HDR10, HDR10+ or HLG) opens on a display that supports HDR but has Windows'
+  "Use HDR" setting off, a dialog says so, once per file: **Enable HDR** pauses playback, turns HDR on for that
+  display (the same switch as in Settings; the screen goes black for a moment) and resumes; **Dismiss** leaves it
+  off, and Windows shows the video tone-mapped to SDR. DV Player never turns HDR on or off by itself: earlier
+  versions switched it on and off with fullscreen, which blacked out the screen each time and once froze the PC.
 
 ## MKV remuxing
 - Nothing is converted ahead of time and no temporary file is written. When the MKV is opened, DV Player reads its
