@@ -33,6 +33,8 @@ internal sealed class MkvToMp4Stream : Stream
         public int ObjectType;           // esds objectTypeIndication for mp4a
         public int BitsPerSample = 16;
         public double FrameTicks;        // duration of one frame (0 = unknown)
+        public AudioConverter? Converter; // audio Windows can't decode, converted by FFmpeg
+        public int Channels, SampleRate;  // set for converted tracks (otherwise the Matroska values)
     }
 
     private readonly MkvFile _mkv;
@@ -42,12 +44,14 @@ internal sealed class MkvToMp4Stream : Stream
     private readonly Dictionary<ulong, object> _imageTracks = new(); // track number -> PgsDecoder or VobSubDecoder
     private readonly uint _timescale;
     private readonly bool _unitTicks;
+    private static readonly bool TraceReads = Environment.GetEnvironmentVariable("DVPLAYER_TRACE_READS") == "1";
     private long _shift; // added to every Matroska timestamp, so the earliest one (which may be negative) becomes 0
     private readonly byte[] _head;
     private readonly byte[] _tail;
     private readonly long[] _slotStart; // one per cluster, plus the start of the tail
     private readonly object _sync = new();
     private readonly List<(int Index, Fragment Fragment)> _cache = new();
+    private readonly List<(int Index, List<MkvFrame> Frames)> _frameCache = new();
     private readonly HashSet<int> _subtitlesSent = new();
     private long _position;
 
@@ -59,16 +63,27 @@ internal sealed class MkvToMp4Stream : Stream
 
     public IReadOnlyList<RemuxSubtitleTrack> SubtitleTracks { get; }
     public IReadOnlyList<string> SkippedTracks { get; }
+
+    /// <summary>Audio tracks converted because Windows can't decode them, e.g. "#2 TrueHD 8 ch → FLAC".</summary>
+    public IReadOnlyList<string> ConvertedTracks { get; private set; } = Array.Empty<string>();
+
+    /// <summary>Track number → what it was converted from and to (for the audio track list).</summary>
+    public IReadOnlyDictionary<ulong, string> ConversionLabels { get; private set; } = new Dictionary<ulong, string>();
+
+    public AudioTarget ConversionTarget { get; }
+
+    /// <summary>The Matroska track number of each audio track, in the order Windows lists them.</summary>
+    public IReadOnlyList<ulong> AudioTrackNumbers => _tracks.Where(t => !t.IsVideo).Select(t => t.Mkv.Number).ToList();
     public string Description { get; }
 
     /// <summary>Opens the file for remuxing, or returns null (with the reason) if it can't be remuxed.</summary>
-    public static MkvToMp4Stream? TryOpen(string path, out string reason)
+    public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, out string reason)
     {
         MkvFile? mkv = null;
         try
         {
             mkv = MkvFile.Open(path);
-            var stream = new MkvToMp4Stream(mkv);
+            var stream = new MkvToMp4Stream(mkv, target);
             reason = "";
             return stream;
         }
@@ -80,9 +95,10 @@ internal sealed class MkvToMp4Stream : Stream
         }
     }
 
-    private MkvToMp4Stream(MkvFile mkv)
+    private MkvToMp4Stream(MkvFile mkv, AudioTarget target)
     {
         _mkv = mkv;
+        ConversionTarget = target;
         ulong scale = mkv.TimestampScale;
         _unitTicks = 1_000_000_000UL % scale == 0 && 1_000_000_000UL / scale <= uint.MaxValue;
         _timescale = _unitTicks ? (uint)(1_000_000_000UL / scale) : 1_000_000;
@@ -105,9 +121,9 @@ internal sealed class MkvToMp4Stream : Stream
                     else _tracks.Insert(0, video);
                     break;
                 case MkvTrack.Audio:
-                    var audio = CreateAudioTrack(t);
-                    if (audio == null) skipped.Add($"{label} (audio codec not supported in MP4 by Windows)");
-                    else _tracks.Add(audio);
+                    var audio = CreateAudioTrack(t) ?? CreateConvertedTrack(t, target, skipped);
+                    if (audio != null) _tracks.Add(audio);
+                    else if (!AudioConverter.CanConvert(t.CodecId)) skipped.Add($"{label} (audio codec not supported in MP4 by Windows)");
                     break;
                 case MkvTrack.Subtitle when t.CodecId is "S_TEXT/UTF8" or "S_TEXT/ASS" or "S_TEXT/SSA" or "S_TEXT/WEBVTT":
                     _textTracks[t.Number] = t;
@@ -124,8 +140,8 @@ internal sealed class MkvToMp4Stream : Stream
         }
         if (!_tracks.Any(t => t.IsVideo)) throw new NotSupportedException("no HEVC or AVC video track");
 
-        ReadFirstFrames();
-        _tracks.RemoveAll(t => !t.IsVideo && t.Entry is "ac-3" or "ec-3" && t.Config == null);
+        ReadFirstFrames(skipped);
+        _tracks.RemoveAll(t => !t.IsVideo && t.Converter == null && t.Entry is "ac-3" or "ec-3" && t.Config == null);
         for (int i = 0; i < _tracks.Count; i++)
         {
             _tracks[i].Id = i + 1;
@@ -143,21 +159,24 @@ internal sealed class MkvToMp4Stream : Stream
         _slotStart = new long[clusters.Count + 1];
         long first = clusters[0].Offset;
         // Slot positions don't depend on the sidx size, only on where the slots start: compute them after the sidx.
+        // A slot holds twice its cluster's size (the frames copied, plus room for the boxes around them) and, for
+        // each converted audio track, the most its packets for the cluster's time span can take.
         var slotSizes = new long[clusters.Count];
         for (int i = 0; i < clusters.Count; i++)
         {
-            long start = 2 * (clusters[i].Offset - first) + i * SlotPadding;
-            long end = i + 1 < clusters.Count
-                ? 2 * (clusters[i + 1].Offset - first) + (i + 1) * SlotPadding
-                : 2 * (clusters[i].Offset + clusters[i].Size - first) + (i + 1) * SlotPadding;
-            slotSizes[i] = end - start;
+            long next = i + 1 < clusters.Count ? clusters[i + 1].Offset : clusters[i].Offset + clusters[i].Size;
+            slotSizes[i] = 2 * (next - clusters[i].Offset) + SlotPadding;
+            foreach (var t in _tracks)
+                if (t.Converter is { } conv)
+                {
+                    var (k0, k1) = conv.PacketRange(clusters[i].Timestamp, ClusterEnd(i));
+                    slotSizes[i] += (k1 - k0) * (conv.MaxPacketBytes + 8) + 512;
+                }
         }
         if (clusters.Count <= ushort.MaxValue && slotSizes.All(s => s < int.MaxValue)) WriteSidx(head, slotSizes);
         _head = head.ToArray();
-        long h = _head.Length;
-        for (int i = 0; i < clusters.Count; i++)
-            _slotStart[i] = h + 2 * (clusters[i].Offset - first) + i * SlotPadding;
-        _slotStart[clusters.Count] = _slotStart[clusters.Count - 1] + slotSizes[^1];
+        _slotStart[0] = _head.Length;
+        for (int i = 0; i < clusters.Count; i++) _slotStart[i + 1] = _slotStart[i] + slotSizes[i];
 
         var tail = new BoxWriter();
         WriteMfra(tail);
@@ -167,7 +186,8 @@ internal sealed class MkvToMp4Stream : Stream
         string dv = video0.Mkv.DvConfig != null
             ? $", Dolby Vision profile {video0.Mkv.DvConfig[2] >> 1} ({FourCC(video0.Mkv.DvConfigType)})"
             : "";
-        Description = $"{video0.Entry}{dv}, {_tracks.Count - 1} audio, {subtitles.Count} text subtitle track(s)";
+        Description = $"{video0.Entry}{dv}, {_tracks.Count - 1} audio, {subtitles.Count} text subtitle track(s)" +
+                      (ConvertedTracks.Count > 0 ? $"; converted: {string.Join("; ", ConvertedTracks)}" : "");
         AppLog.Write($"remux: {Description}; timescale {_timescale}; {clusters.Count} clusters; " +
             $"virtual size {Length:N0} bytes; head {_head.Length:N0}; skipped: {string.Join("; ", skipped)}");
     }
@@ -245,19 +265,71 @@ internal sealed class MkvToMp4Stream : Stream
         return o;
     }
 
-    /// <summary>
-    /// Reads the first cluster(s): AC-3 and E-AC-3 need a few header fields from their first frame, and the
-    /// earliest timestamp (audio often starts slightly before 0 because of encoder priming) sets the time shift.
-    /// </summary>
-    private void ReadFirstFrames()
+    /// <summary>An audio track Windows can't decode, to be converted (set up in ReadFirstFrames).</summary>
+    private OutTrack? CreateConvertedTrack(MkvTrack t, AudioTarget target, List<string> skipped)
     {
-        var pending = _tracks.Where(t => t.Entry is "ac-3" or "ec-3").ToDictionary(t => t.Mkv.Number);
+        if (!AudioConverter.CanConvert(t.CodecId)) return null;
+        string label = $"#{t.Number} {t.CodecId}";
+        if (!FFmpegLoader.Available) { skipped.Add($"{label} (Windows can't decode it and FFmpeg is not installed)"); return null; }
+        bool windows = WindowsAudioDecoders.CanDecode(t.CodecId);
+        try
+        {
+            return new OutTrack { Mkv = t, Converter = new AudioConverter(t, target, _mkv.TimestampScale), Entry = windows ? "windows" : "" };
+        }
+        catch (Exception ex)
+        {
+            skipped.Add($"{label} ({ex.Message})");
+            return null;
+        }
+    }
+
+    /// <summary>Where cluster i's time span ends (Matroska units): the next cluster, or the end of the file.</summary>
+    private double ClusterEnd(int i) =>
+        i + 1 < _mkv.Clusters.Count ? _mkv.Clusters[i + 1].Timestamp : Math.Max(_mkv.Duration, _mkv.Clusters[i].Timestamp) + 0.5e9 / _mkv.TimestampScale;
+
+    /// <summary>A cluster's frames, from a small cache (converted audio also needs the neighbouring clusters).</summary>
+    private List<MkvFrame> FramesOf(int index)
+    {
+        foreach (var (i, frames) in _frameCache) if (i == index) return frames;
+        var read = _mkv.ReadFrames(index);
+        _frameCache.Add((index, read));
+        if (_frameCache.Count > 3) _frameCache.RemoveAt(0);
+        return read;
+    }
+
+    /// <summary>One track's frames with timestamps in [from, to] (Matroska units).</summary>
+    private List<MkvFrame> TrackFrames(ulong track, double from, double to)
+    {
+        var clusters = _mkv.Clusters;
+        int lo = 0, hi = clusters.Count - 1, c = 0;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) / 2;
+            if (clusters[mid].Timestamp <= from) { c = mid; lo = mid + 1; } else hi = mid - 1;
+        }
+        var result = new List<MkvFrame>();
+        for (; c < clusters.Count && clusters[c].Timestamp <= to; c++)
+            foreach (var f in FramesOf(c))
+                if (f.Track == track && f.Timestamp >= from && f.Timestamp <= to) result.Add(f);
+        return result;
+    }
+
+    /// <summary>
+    /// Reads the first cluster(s): AC-3 and E-AC-3 need a few header fields from their first frame, converted tracks
+    /// learn their format from their first frames, and the earliest timestamp (audio often starts slightly before 0
+    /// because of encoder priming) sets the time shift.
+    /// </summary>
+    private void ReadFirstFrames(List<string> skipped)
+    {
+        var pending = _tracks.Where(t => t.Converter == null && t.Entry is "ac-3" or "ec-3").ToDictionary(t => t.Mkv.Number);
+        var converted = _tracks.Where(t => t.Converter != null).ToDictionary(t => t.Mkv.Number, _ => new List<MkvFrame>());
         long earliest = 0;
-        for (int c = 0; c < _mkv.Clusters.Count && c < 64 && (c == 0 || pending.Count > 0); c++)
+        for (int c = 0; c < _mkv.Clusters.Count && c < 64 && (c == 0 || pending.Count > 0 || converted.Values.Any(l => l.Count < 200)); c++)
         {
             foreach (var f in _mkv.ReadFrames(c))
             {
                 if (_tracks.Any(t => t.Mkv.Number == f.Track)) earliest = Math.Min(earliest, f.Timestamp);
+                if (converted.TryGetValue(f.Track, out var list) && list.Count < 200) list.Add(f);
                 if (!pending.TryGetValue(f.Track, out var t)) continue;
                 if (t.Entry == "ac-3") t.Config = AudioConfig.Dac3(f.Data);
                 else
@@ -270,6 +342,37 @@ internal sealed class MkvToMp4Stream : Stream
             }
         }
         _shift = -earliest;
+
+        var labels = new Dictionary<ulong, string>();
+        var described = new List<string>();
+        foreach (var t in _tracks.Where(t => t.Converter != null).ToList())
+        {
+            var conv = t.Converter!;
+            bool windows = t.Entry == "windows";
+            try
+            {
+                conv.Initialize(converted[t.Mkv.Number]);
+            }
+            catch (Exception ex)
+            {
+                skipped.Add($"#{t.Mkv.Number} {t.Mkv.CodecId} (can't convert: {ex.Message})");
+                conv.Dispose();
+                _tracks.Remove(t);
+                continue;
+            }
+            t.Entry = conv.Entry;
+            t.Config = conv.Config;
+            t.ObjectType = 0x40;
+            t.BitsPerSample = conv.Bits;
+            t.Channels = conv.Channels;
+            t.SampleRate = conv.SampleRate;
+            string target = conv.Target switch { AudioTarget.Flac => "FLAC", AudioTarget.Aac => "AAC", _ => "AC-3" };
+            labels[t.Mkv.Number] = $"{conv.SourceName} → {target}";
+            described.Add($"#{t.Mkv.Number} {conv.SourceName} {conv.SourceChannels} ch → {target} {conv.Channels} ch" +
+                          (windows ? " (Windows has a decoder, converted anyway)" : " (no Windows decoder)"));
+        }
+        ConversionLabels = labels;
+        ConvertedTracks = described;
     }
 
     // ---------------------------------------------------------------- header boxes
@@ -407,9 +510,10 @@ internal sealed class MkvToMp4Stream : Stream
     private static void WriteAudioEntry(BoxWriter w, OutTrack t) => w.Box(t.Entry, () =>
     {
         var m = t.Mkv;
-        int rate = (int)Math.Round(m.SampleRate > 0 ? m.SampleRate : 48000);
+        int rate = t.SampleRate > 0 ? t.SampleRate : (int)Math.Round(m.SampleRate > 0 ? m.SampleRate : 48000);
+        int channels = t.Channels > 0 ? t.Channels : m.Channels;
         w.Zeros(6); w.U16(1); w.Zeros(8);
-        w.U16(Math.Max(1, m.Channels)); w.U16(t.BitsPerSample); w.U16(0); w.U16(0);
+        w.U16(Math.Max(1, channels)); w.U16(t.BitsPerSample); w.U16(0); w.U16(0);
         w.U32(rate < 65536 ? (uint)rate << 16 : 0);
         switch (t.Entry)
         {
@@ -510,6 +614,9 @@ internal sealed class MkvToMp4Stream : Stream
         private readonly byte[] _free;                   // header of the padding box
         private readonly long _slotSize;
 
+        /// <summary>Where each track's moof + mdat lies in the slot (for DVPLAYER_TRACE_READS).</summary>
+        public List<(int Track, long Start, long End)> Parts { get; } = new();
+
         public Fragment(List<(byte[] Buf, int Off, int Len)> segments, long slotSize)
         {
             _segments = segments;
@@ -585,23 +692,53 @@ internal sealed class MkvToMp4Stream : Stream
     private Fragment BuildFragment(int index)
     {
         long slotSize = _slotStart[index + 1] - _slotStart[index];
-        var frames = _mkv.ReadFrames(index);
+        var frames = FramesOf(index);
         EmitSubtitles(index, frames);
 
         var runs = new Dictionary<ulong, TrackRun>();
         foreach (var f in frames)
         {
-            if (!_byNumber.TryGetValue(f.Track, out var t)) continue;
+            if (!_byNumber.TryGetValue(f.Track, out var t) || t.Converter != null) continue;
             if (!runs.TryGetValue(f.Track, out var run)) runs[f.Track] = run = new TrackRun { Track = t };
             run.Frames.Add(f);
         }
+        // Converted tracks: their packets for this cluster's time span, encoded now.
+        foreach (var t in _tracks)
+        {
+            if (t.Converter is not { } conv) continue;
+            var (k0, k1) = conv.PacketRange(_mkv.Clusters[index].Timestamp, ClusterEnd(index));
+            if (k1 <= k0) continue;
+            var (from, to) = conv.FramesWanted(k0, k1);
+            List<byte[]> packets;
+            try { packets = conv.Convert(k0, k1, TrackFrames(t.Mkv.Number, from, to)); }
+            catch (Exception ex)
+            {
+                AppLog.Write($"convert #{t.Mkv.Number} cluster {index} failed: {ex.Message}");
+                continue;
+            }
+            var run = new TrackRun { Track = t };
+            var durations = new long[packets.Count];
+            long previous = Ticks(conv.UnitsAt(k0 * conv.FrameSize));
+            run.BaseTime = Math.Max(0, previous);
+            for (int i = 0; i < packets.Count; i++)
+            {
+                long next = Ticks(conv.UnitsAt((k0 + i + 1) * conv.FrameSize));
+                durations[i] = Math.Max(0, next - previous);
+                previous = next;
+                run.Frames.Add(new MkvFrame(t.Mkv.Number, 0, true, packets[i], 0, packets[i].Length, 0, 0));
+            }
+            run.Durations = durations;
+            runs[t.Mkv.Number] = run;
+        }
+
         var ordered = runs.Values.OrderBy(r => r.Track.Id).ToList();
         if (ordered.Count == 0) return new Fragment(new(), slotSize);
-        foreach (var run in ordered) ComputeTiming(run);
+        foreach (var run in ordered) if (run.Track.Converter == null) ComputeTiming(run);
 
         // One moof + mdat per track. With all tracks in one moof, Windows deadlocks when it seeks in a fragmented MP4
         // that has audio and Dolby Vision video (ffmpeg's fragmented files do the same; separate_moof files do not).
         var segments = new List<(byte[] Buf, int Off, int Len)>();
+        var parts = new List<(int Track, long Start, long End)>();
         for (int r = 0; r < ordered.Count; r++)
         {
             var run = ordered[r];
@@ -610,7 +747,7 @@ internal sealed class MkvToMp4Stream : Stream
             long dataOffsetAt = 0;
             w.Box("moof", () =>
             {
-                w.FullBox("mfhd", 0, 0, () => w.U32((uint)(index * ordered.Count + r + 1)));
+                w.FullBox("mfhd", 0, 0, () => w.U32((uint)(index * _tracks.Count + r + 1)));
                 w.Box("traf", () =>
                 {
                     // default-base-is-moof; audio samples are all sync samples
@@ -646,10 +783,14 @@ internal sealed class MkvToMp4Stream : Stream
             if (large) { w.U32(1); w.FourCC("mdat"); w.U64(payload + 16); }
             else { w.U32((uint)(payload + 8)); w.FourCC("mdat"); }
             var header = w.ToArray();
+            long partStart = segments.Sum(x => (long)x.Len);
             segments.Add((header, 0, header.Length));
             foreach (var f in run.Frames) segments.Add((f.Buffer, f.Offset, f.Length));
+            parts.Add((run.Track.Id, partStart, partStart + header.Length + payload));
         }
-        return new Fragment(segments, slotSize);
+        var fragment = new Fragment(segments, slotSize);
+        fragment.Parts.AddRange(parts);
+        return fragment;
     }
 
     /// <summary>
@@ -813,7 +954,16 @@ internal sealed class MkvToMp4Stream : Stream
         }
         int i = Array.BinarySearch(_slotStart, 0, _slotStart.Length - 1, pos);
         if (i < 0) i = ~i - 1;
-        return GetFragment(i).ReadAt(pos - _slotStart[i], dest);
+        var fragment = GetFragment(i);
+        int read = fragment.ReadAt(pos - _slotStart[i], dest);
+        if (TraceReads)
+        {
+            long a = pos - _slotStart[i], b = a + read;
+            var tracks = fragment.Parts.Where(x => x.Start < b && x.End > a).Select(x => x.Track.ToString());
+            AppLog.Write($"read cluster {i} ({UnitsToTime(_mkv.Clusters[i].Timestamp + _shift):mm\\:ss\\.f}) " +
+                         $"tracks [{string.Join(",", tracks)}] {read} bytes");
+        }
+        return read;
     }
 
     public override void Flush() { }
@@ -826,6 +976,8 @@ internal sealed class MkvToMp4Stream : Stream
             lock (_sync)
             {
                 _cache.Clear();
+                _frameCache.Clear();
+                foreach (var t in _tracks) t.Converter?.Dispose();
                 _mkv.Dispose();
             }
         base.Dispose(disposing);

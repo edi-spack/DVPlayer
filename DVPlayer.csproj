@@ -16,6 +16,7 @@
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <EnableMsixTooling>true</EnableMsixTooling> <!-- generates DVPlayer.pri, needed by unpackaged WinUI apps -->
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Version>2.0.0</Version>
@@ -26,7 +27,13 @@
     <Compile Remove="publish\**" />
     <None Remove="publish\**" />
   </ItemGroup>
+  <!-- FFmpeg (LGPL), used only to convert audio Windows can't decode; get-ffmpeg.cmd downloads it. -->
   <ItemGroup>
+    <None Include="ffmpeg\*.dll;ffmpeg\LICENSE.txt" Link="ffmpeg\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FFmpeg.AutoGen" Version="8.1.0" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
   </ItemGroup>
 </Project>

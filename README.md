@@ -11,9 +11,13 @@ Windows' own media pipeline — the same one "Movies & TV" and "Media Player" us
 - To build: .NET 8 SDK (the Windows App SDK comes from NuGet) (`winget install Microsoft.DotNet.SDK.8`)
 
 ## Build
-Double-click `build.cmd` (or run `dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained false -o publish`).
-The player is `publish\DVPlayer.exe`; keep the whole `publish` folder together (it holds the Windows App SDK runtime
-and the app's UI resources). You can set it as "Open with" for .mkv/.mp4.
+Double-click `build.cmd` (or run `get-ffmpeg.cmd`, then `dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained false -o publish`).
+The player is `publish\DVPlayer.exe`; keep the whole `publish` folder together (it holds the Windows App SDK runtime,
+the app's UI resources and the `ffmpeg` folder). You can set it as "Open with" for .mkv/.mp4.
+
+`get-ffmpeg.cmd` downloads FFmpeg 8.1 (LGPL build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds))
+once into `ffmpeg\` and keeps `avcodec-62.dll`, `avutil-60.dll`, `swresample-6.dll` (about 95 MB) and FFmpeg's
+licence. They are not in the repository. Without them, DTS and TrueHD tracks are left out of remuxed MKV files.
 
 ## Controls
 | Action | Mouse | Keyboard |
@@ -54,8 +58,8 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
 - Carried over: the first HEVC or AVC video track; AAC, AC-3, E-AC-3, MP3 and FLAC audio; text subtitles (SRT,
   ASS/SSA, WebVTT) and image subtitles (PGS from Blu-rays, VobSub from DVDs). DV Player reads the subtitles itself and
   draws them like other subtitles, offset included; PGS and VobSub pictures are decoded only when they are shown.
-- Left out: DTS and TrueHD (Windows has no decoder for them), Opus (Windows decodes it, but its MP4 reader refuses
-  Opus in MP4) and Vorbis (no common MP4 mapping). If the MKV can't be remuxed (no HEVC/AVC video, clusters of
+- Converted: DTS (core, DTS-HD MA, DTS Express), TrueHD and MLP, which Windows can't decode (see "Audio conversion").
+- Left out: Opus (Windows decodes it, but its MP4 reader refuses Opus in MP4) and Vorbis (no common MP4 mapping). If the MKV can't be remuxed (no HEVC/AVC video, clusters of
   unknown size, encrypted), it is played directly as before. Set `DVPLAYER_REMUX=0` to always play MKV files directly.
 - FLAC: Windows decodes FLAC from the remuxed MP4 (16 and 24 bit tested), but lists the track as "(unsupported)"; it
   does the same for FLAC in MP4 files made by other tools.
@@ -68,12 +72,35 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
   threads and checks that the bytes always match (result in `input.mkv.verify.log`). `--remux` also saves the
   image subtitles it finds as PNG files next to the output.
 
+## Audio conversion
+Windows has no DTS or TrueHD decoder (it only has "IEC-61937 converters" that pass the bitstream to an AV receiver
+over HDMI / S/PDIF). DV Player checks this on each PC: it asks Media Foundation for a decoder that turns the format
+into PCM, and logs the answer. In a remuxed MKV such tracks are converted with FFmpeg while the file plays:
+- Each cluster's audio is decoded and re-encoded when Windows reads that part of the virtual MP4, a few seconds ahead
+  of playback. Packets lie on a fixed grid counted from the track's start, so parts converted separately (after a
+  seek, say) join up exactly; decoding starts a little earlier (TrueHD can only start at a restart point).
+- The format is chosen in the box next to the audio track list, which appears when a file has such tracks:
+  **FLAC** (lossless, up to 7.1, the default), **AAC** (384 kb/s for 5.1) or **AC-3** (Dolby Digital, 640 kb/s).
+  AAC and AC-3 carry at most 5.1; 7.1 is downmixed. Changing it reopens the file at the same position, with the same
+  audio and subtitle tracks; the choice is saved in `%LOCALAPPDATA%\DVPlayer\settings.txt`.
+- Windows reads every audio track's data while playing (its reads span all tracks of a fragment), so every
+  converted track is converted, not just the one playing. That costs a little CPU per track.
+- Converted tracks are labelled in the audio list, e.g. "TrueHD → FLAC". Atmos and DTS:X height/object information is
+  lost (decoding keeps the 7.1 / 5.1 bed). Lossy conversion (AAC / AC-3) needs 32, 44.1 or 48 kHz audio; other rates
+  are only converted to FLAC.
+- Tested with DTS and TrueHD made by FFmpeg's encoders: TrueHD → FLAC is bit-identical to FFmpeg's own decoding
+  over the whole file; AAC and AC-3 match FFmpeg's continuous encoding with no glitches where clusters join.
+  DTS-HD MA could not be tested (no encoder is freely available).
+- `DVPLAYER_CONVERT=flac|aac|ac3` sets the format for `--remux`; `DVPLAYER_TRACE_READS=1` logs which tracks Windows
+  reads.
+
 ## Status line
 - **File:** what the file declares, read from its Dolby Vision configuration record (e.g. "Dolby Vision profile 8.1").
 - **Windows:** what Windows is doing with the video. Windows' playback API does not report Dolby Vision, so the
   player shows "Dolby Vision active" when the file is a DV MP4 (or a remuxed DV MKV) and Windows has loaded its
   Dolby Vision plugin; for DV in an MKV played directly it names the base layer that is shown instead.
-- "MKV remuxed to MP4 by DV Player" is shown while an MKV plays through the remuxer.
+- "MKV remuxed to MP4 by DV Player" is shown while an MKV plays through the remuxer, and "Audio: TrueHD → FLAC"
+  (for example) while a converted track plays.
 
 ## How it works
 - `Windows.Media.Playback.MediaPlayer` handles demuxing (MKV/MP4), decoding, HDR and Dolby Vision.
@@ -89,6 +116,13 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
 - For embedded subtitles, a *negative* offset (subtitles earlier) only works for lines already shown, e.g. after
   seeking back: Windows hands each subtitle to the app only when playback reaches it. External subtitle files
   support any offset.
-- **DTS / DTS-HD audio plays silent**: Windows has no DTS decoder, although it reports the track as supported.
-  Such tracks are labelled "(no sound: Windows can't decode DTS)". Media Player has the same problem.
-- Other audio codecs Windows can't decode (e.g. TrueHD) show as "(unsupported)".
+- **DTS / DTS-HD audio in MP4 files, or in MKV files played directly** (`DVPLAYER_REMUX=0`), plays silent: Windows has
+  no DTS decoder, although it reports the track as supported. Such tracks are labelled "(no sound: Windows can't
+  decode DTS)". Media Player has the same problem. In remuxed MKV files they are converted (see above).
+- Other audio codecs Windows can't decode show as "(unsupported)".
+
+## Licence
+DV Player is MIT-licensed. The FFmpeg DLLs that `get-ffmpeg.cmd` downloads are separate libraries under the
+LGPL (version 3 for this build; the licence is copied to `ffmpeg\LICENSE.txt`), loaded at run time and replaceable
+by any compatible FFmpeg 8.1 build. DTS and Dolby hold patents on their formats; check what applies before
+distributing builds that include the FFmpeg DLLs.

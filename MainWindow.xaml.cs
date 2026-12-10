@@ -66,11 +66,17 @@ public sealed partial class MainWindow : Window
 
     // MKV files are remuxed to MP4 on the fly (see MkvToMp4Stream): Windows applies Dolby Vision only to MP4.
     private MkvToMp4Stream? _remux;
+    private AudioTarget _audioTarget = AudioTarget.Flac;
     private readonly ConcurrentQueue<(ulong Track, SubCue Cue)> _incomingRemuxCues = new();
     private readonly Dictionary<ulong, List<SubCue>> _remuxCues = new();
     private readonly ConcurrentQueue<(ulong Track, RemuxImageCue Cue)> _incomingRemuxImages = new();
     private readonly Dictionary<ulong, List<RemuxImageCue>> _remuxImages = new();
     private ulong _activeRemuxTrack;
+
+    /// <summary>What a reopen (after changing the audio conversion format) restores.</summary>
+    private sealed record ReopenState(TimeSpan Position, int Audio, Choice? Subtitles, double Offset, bool Playing);
+
+    private ReopenState? _restore;
 
     private sealed record Choice(string Text, int Embedded = -1, int External = -1, ulong Remuxed = 0)
     {
@@ -80,6 +86,8 @@ public sealed partial class MainWindow : Window
     public MainWindow(string? initialFile)
     {
         InitializeComponent();
+        _audioTarget = LoadAudioTarget();
+        SelectConvertItem();
         _hwnd = WindowNative.GetWindowHandle(this);
 
         // ---- window ----
@@ -204,10 +212,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OpenMedia(string path)
+    private async void OpenMedia(string path, ReopenState? restore = null)
     {
         try
         {
+            _restore = restore;
             _player.Pause();
             _player.Source = null;
             _item = null;
@@ -219,13 +228,13 @@ public sealed partial class MainWindow : Window
             while (_incomingRemuxImages.TryDequeue(out _)) { }
             path = Path.GetFullPath(path); // StorageFile rejects forward slashes
             _path = path;
-            _externalSubs.Clear();
+            if (restore == null) _externalSubs.Clear();
             ClearActiveSubtitles();
             _videoInfo = "";
             _fileInfo = "";
             _fileDv = null;
             _video10Bit = false;
-            OffsetBox.Value = 0;
+            OffsetBox.Value = restore?.Offset ?? 0;
             ResetTrackLists();
 
             var source = await CreateSourceAsync(path);
@@ -236,7 +245,7 @@ public sealed partial class MainWindow : Window
             item.VideoTracksChanged += (_, _) => Ui(RefreshVideoInfo);
             _item = item;
 
-            FindSidecarSubtitles(path);
+            if (restore == null) FindSidecarSubtitles(path);
             Title = $"{Path.GetFileName(path)} — DV Player";
             StatusText.Text = "Opening…";
             EmptyHint.Visibility = Visibility.Collapsed;
@@ -252,7 +261,7 @@ public sealed partial class MainWindow : Window
             }));
 
             _player.Source = item;
-            _player.Play();
+            if (restore?.Playing != false) _player.Play();
             UpdatePlayButton();
         }
         catch (Exception ex)
@@ -271,7 +280,7 @@ public sealed partial class MainWindow : Window
         if (ext is ".mkv" or ".mk3d" && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
         {
             string reason = "";
-            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, out reason));
+            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, out reason));
             if (remux != null)
             {
                 remux.SubtitleCue += (track, cue) => _incomingRemuxCues.Enqueue((track, cue));
@@ -302,11 +311,74 @@ public sealed partial class MainWindow : Window
 
     private void OnMediaOpened()
     {
+        if (_restore is { } r && _item != null)
+        {
+            // Reopened for another audio conversion format: back to where the user was.
+            if (r.Audio >= 0 && r.Audio < _item.AudioTracks.Count) _item.AudioTracks.SelectedIndex = r.Audio;
+            _player.PlaybackSession.Position = r.Position;
+        }
         RefreshAudioTracks();
         RefreshSubtitleTracks();
+        if (_restore?.Subtitles is { } subs)
+            foreach (var item in SubsBox.Items)
+                if (item is Choice c && c == subs) { SubsBox.SelectedItem = c; break; }
+        _restore = null;
         RefreshVideoInfo();
         LayoutSubtitles();
         UpdatePlayButton();
+    }
+
+    // ------------------------------------------------------------------ audio conversion format
+
+    private static string SettingsPath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DVPlayer", "settings.txt");
+
+    private static AudioTarget LoadAudioTarget()
+    {
+        try
+        {
+            foreach (var line in File.ReadAllLines(SettingsPath))
+                if (line.StartsWith("convert=", StringComparison.Ordinal)) return AudioTargets.Parse(line[8..]);
+        }
+        catch { }
+        return AudioTarget.Flac;
+    }
+
+    private static void SaveAudioTarget(AudioTarget target)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
+            File.WriteAllText(SettingsPath, $"convert={target.ToString().ToLowerInvariant()}{Environment.NewLine}");
+        }
+        catch (Exception ex) { AppLog.Write($"settings not saved: {ex.Message}"); }
+    }
+
+    private void SelectConvertItem()
+    {
+        _updatingUi = true;
+        string tag = _audioTarget.ToString().ToLowerInvariant();
+        foreach (var o in ConvertBox.Items)
+            if (o is ComboBoxItem { Tag: string t } item && t == tag) ConvertBox.SelectedItem = item;
+        _updatingUi = false;
+    }
+
+    private void OnConvertSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingUi || ConvertBox.SelectedItem is not ComboBoxItem { Tag: string tag }) return;
+        var target = AudioTargets.Parse(tag);
+        if (target == _audioTarget) return;
+        _audioTarget = target;
+        SaveAudioTarget(target);
+        if (_path != null && _remux is { ConvertedTracks.Count: > 0 } && _item != null)
+        {
+            var session = _player.PlaybackSession;
+            var state = new ReopenState(session.Position, _item.AudioTracks.SelectedIndex, SubsBox.SelectedItem as Choice, Offset,
+                                        session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening);
+            AppLog.Write($"audio conversion format -> {target}; reopening at {state.Position}");
+            OpenMedia(_path, state);
+        }
+        if (!ConvertBox.IsDropDownOpen) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
     }
 
     private void ShowMediaError(MediaPlayerFailedEventArgs e)
@@ -355,6 +427,12 @@ public sealed partial class MainWindow : Window
         if (_fileInfo.Length > 0) parts.Add("File: " + _fileInfo);
         if (_videoInfo.Length > 0) parts.Add("Windows: " + DescribeWindowsVideo());
         if (_remux != null) parts.Add("MKV remuxed to MP4 by DV Player");
+        if (_remux is { ConvertedTracks.Count: > 0 } && _item != null)
+        {
+            int a = _item.AudioTracks.SelectedIndex;
+            if (a >= 0 && a < _remux.AudioTrackNumbers.Count && _remux.ConversionLabels.TryGetValue(_remux.AudioTrackNumbers[a], out var label))
+                parts.Add($"Audio: {label}");
+        }
         StatusText.Text = parts.Count > 0 ? string.Join("   ·   ", parts) : "Opening…";
     }
 
@@ -454,10 +532,14 @@ public sealed partial class MainWindow : Window
             var t = _item.AudioTracks[i];
             string codec = "";
             try { codec = SubtypeName(t.GetEncodingProperties().Subtype); } catch { }
-            string name = Describe(i, t.Label, t.Language, t.Name, codec);
+            string? converted = null;
+            if (_remux != null && i < _remux.AudioTrackNumbers.Count)
+                _remux.ConversionLabels.TryGetValue(_remux.AudioTrackNumbers[i], out converted);
+            string name = Describe(i, t.Label, t.Language, t.Name, converted ?? codec);
             try
             {
-                if (t.SupportInfo.DecoderStatus is MediaDecoderStatus.UnsupportedSubtype or MediaDecoderStatus.UnsupportedEncoderProperties)
+                // Windows reports FLAC in MP4 as unsupported, yet decodes it.
+                if (converted == null && t.SupportInfo.DecoderStatus is MediaDecoderStatus.UnsupportedSubtype or MediaDecoderStatus.UnsupportedEncoderProperties)
                     name += " (unsupported)";
                 else if (IsDts(codec))
                     name += " (no sound: Windows can't decode DTS)"; // reported as supported, but plays silent
@@ -467,6 +549,7 @@ public sealed partial class MainWindow : Window
             AppLog.Write($"audio {name} decoder={SafeStatus(() => t.SupportInfo.DecoderStatus)}");
         }
         if (AudioBox.Items.Count == 0) AudioBox.Items.Add(new Choice("(none)"));
+        ConvertBox.Visibility = _remux is { ConvertedTracks.Count: > 0 } ? Visibility.Visible : Visibility.Collapsed;
         int sel = _item.AudioTracks.SelectedIndex;
         AudioBox.SelectedIndex = sel >= 0 && sel < AudioBox.Items.Count ? sel : 0;
         _updatingUi = false;
@@ -476,7 +559,11 @@ public sealed partial class MainWindow : Window
     {
         if (_updatingUi || _item == null) return;
         if (AudioBox.SelectedItem is Choice { Embedded: >= 0 } c)
+        {
+            AppLog.Write($"audio switch to #{c.Embedded + 1} at {_player.PlaybackSession.Position}");
             _item.AudioTracks.SelectedIndex = c.Embedded;
+            UpdateStatus();
+        }
         if (!AudioBox.IsDropDownOpen) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
     }
 
@@ -486,7 +573,7 @@ public sealed partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(name)) bits.Add(name!);
         else if (!string.IsNullOrWhiteSpace(label)) bits.Add(label!);
         if (!string.IsNullOrWhiteSpace(lang)) bits.Add($"[{lang}]");
-        if (!string.IsNullOrWhiteSpace(codec) && codec.Length <= 12) bits.Add(codec);
+        if (!string.IsNullOrWhiteSpace(codec) && codec.Length <= 20) bits.Add(codec);
         return string.Join(" ", bits);
     }
 
@@ -895,7 +982,7 @@ public sealed partial class MainWindow : Window
         }
 
         if (_fullscreen && Bar.Visibility == Visibility.Visible && (DateTime.UtcNow - _lastActivity).TotalSeconds > 3
-            && !_seekDragging && !AudioBox.IsDropDownOpen && !SubsBox.IsDropDownOpen && !_dialogOpen
+            && !_seekDragging && !AudioBox.IsDropDownOpen && !ConvertBox.IsDropDownOpen && !SubsBox.IsDropDownOpen && !_dialogOpen
             && s.PlaybackState == MediaPlaybackState.Playing)
         {
             Bar.Visibility = Visibility.Collapsed;
@@ -997,7 +1084,7 @@ public sealed partial class MainWindow : Window
         var focused = FocusManager.GetFocusedElement(Root.XamlRoot);
         // Typing in the offset box, or a dropdown open: leave keys alone. A focused, closed ComboBox keeps only
         // its navigation keys (Space / arrows); the other shortcuts still work.
-        bool typing = focused is TextBox || AudioBox.IsDropDownOpen || SubsBox.IsDropDownOpen;
+        bool typing = focused is TextBox || AudioBox.IsDropDownOpen || ConvertBox.IsDropDownOpen || SubsBox.IsDropDownOpen;
         bool comboFocused = focused is ComboBox or ComboBoxItem;
         bool navKey = e.Key is VirtualKey.Space or VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down;
         bool editing = typing || (comboFocused && navKey);

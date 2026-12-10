@@ -31,7 +31,7 @@ internal static class RemuxTool
                 File.WriteAllText(output + ".log", "OK transcoded\n");
                 return;
             }
-            using var stream = MkvToMp4Stream.TryOpen(input, out string reason) ?? throw new InvalidOperationException(reason);
+            using var stream = MkvToMp4Stream.TryOpen(input, AudioTargets.Parse(Environment.GetEnvironmentVariable("DVPLAYER_CONVERT")), out string reason) ?? throw new InvalidOperationException(reason);
             if (mode == "--verify")
             {
                 log = await VerifyAsync(stream, int.TryParse(output, out int n) ? n : 4000);
