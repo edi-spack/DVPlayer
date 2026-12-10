@@ -8,10 +8,17 @@ public partial class App : Application
 
     public App() => InitializeComponent();
 
-    protected override void OnLaunched(LaunchActivatedEventArgs args)
+    protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
         // Unpackaged apps get their command line from the process, not from the launch arguments.
         var argv = Environment.GetCommandLineArgs();
+        if (argv.Length >= 4 && argv[1] is "--remux" or "--mf-transcode")
+        {
+            // Diagnostics (see RemuxTool), then quit.
+            await Remux.RemuxTool.RunAsync(argv[1], argv[2], argv[3]);
+            Exit();
+            return;
+        }
         _window = new MainWindow(argv.Length > 1 ? argv[1] : null);
         _window.Activate();
     }

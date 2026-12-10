@@ -1,0 +1,801 @@
+using System.Text;
+
+namespace DVPlayer.Remux;
+
+internal sealed record RemuxSubtitleTrack(ulong Number, string? Name, string Language, string CodecId);
+
+/// <summary>
+/// Presents a Matroska file as a fragmented MP4 file, built on the fly, so Windows' MP4 reader (the only one that
+/// hands Dolby Vision to the Dolby Vision plugin) can play it. Nothing is converted ahead of time and the frames are
+/// copied unchanged: HEVC in Matroska is already length-prefixed exactly as MP4 wants, and the Dolby Vision
+/// configuration record (dvcC / dvvC) is copied from the track's BlockAdditionMapping into the sample description.
+///
+/// Layout of the virtual file:
+///   ftyp, moov (track descriptions, no samples), sidx (one entry per cluster)
+///   one slot per Matroska cluster: moof + mdat with that cluster's frames, padded with a 'free' box
+///   mfra (random-access table built from the Matroska cues)
+/// A cluster's slot is placed at a position computed from its position in the Matroska file (twice its distance
+/// from the first cluster, plus some padding), so every slot can be found without converting what comes before it,
+/// and a slot is always big enough for the fragment built from its cluster.
+/// </summary>
+internal sealed class MkvToMp4Stream : Stream
+{
+    private const long SlotPadding = 4096;
+    private const int CacheSize = 4;
+
+    private sealed class OutTrack
+    {
+        public int Id;
+        public MkvTrack Mkv = null!;
+        public bool IsVideo;
+        public string Entry = "";        // sample entry type: hvc1, dvh1, avc1, mp4a, ac-3, ec-3
+        public byte[]? Config;           // dac3 / dec3 payload, or the AAC AudioSpecificConfig
+        public int ObjectType;           // esds objectTypeIndication for mp4a
+        public double FrameTicks;        // duration of one frame (0 = unknown)
+    }
+
+    private readonly MkvFile _mkv;
+    private readonly List<OutTrack> _tracks = new();
+    private readonly Dictionary<ulong, OutTrack> _byNumber = new();
+    private readonly Dictionary<ulong, MkvTrack> _textTracks = new();
+    private readonly uint _timescale;
+    private readonly bool _unitTicks;
+    private long _shift; // added to every Matroska timestamp, so the earliest one (which may be negative) becomes 0
+    private readonly byte[] _head;
+    private readonly byte[] _tail;
+    private readonly long[] _slotStart; // one per cluster, plus the start of the tail
+    private readonly object _sync = new();
+    private readonly List<(int Index, Fragment Fragment)> _cache = new();
+    private readonly HashSet<int> _subtitlesSent = new();
+    private long _position;
+
+    /// <summary>A text subtitle line read from the file (raised on the thread that reads the stream).</summary>
+    public event Action<ulong, SubCue>? SubtitleCue;
+
+    public IReadOnlyList<RemuxSubtitleTrack> SubtitleTracks { get; }
+    public IReadOnlyList<string> SkippedTracks { get; }
+    public string Description { get; }
+
+    /// <summary>Opens the file for remuxing, or returns null (with the reason) if it can't be remuxed.</summary>
+    public static MkvToMp4Stream? TryOpen(string path, out string reason)
+    {
+        MkvFile? mkv = null;
+        try
+        {
+            mkv = MkvFile.Open(path);
+            var stream = new MkvToMp4Stream(mkv);
+            reason = "";
+            return stream;
+        }
+        catch (Exception ex)
+        {
+            mkv?.Dispose();
+            reason = ex.Message;
+            return null;
+        }
+    }
+
+    private MkvToMp4Stream(MkvFile mkv)
+    {
+        _mkv = mkv;
+        ulong scale = mkv.TimestampScale;
+        _unitTicks = 1_000_000_000UL % scale == 0 && 1_000_000_000UL / scale <= uint.MaxValue;
+        _timescale = _unitTicks ? (uint)(1_000_000_000UL / scale) : 1_000_000;
+
+        var skipped = new List<string>();
+        var subtitles = new List<RemuxSubtitleTrack>();
+        foreach (var t in mkv.Tracks)
+        {
+            string label = $"#{t.Number} {t.CodecId}";
+            if (!t.Enabled) continue;
+            if (t.Encrypted) { skipped.Add($"{label} (encrypted or unsupported compression)"); continue; }
+            switch (t.Type)
+            {
+                case MkvTrack.Video when _tracks.Any(x => x.IsVideo):
+                    skipped.Add($"{label} (only the first video track is used)");
+                    break;
+                case MkvTrack.Video:
+                    var video = CreateVideoTrack(t);
+                    if (video == null) skipped.Add($"{label} (video codec not supported by the remuxer)");
+                    else _tracks.Insert(0, video);
+                    break;
+                case MkvTrack.Audio:
+                    var audio = CreateAudioTrack(t);
+                    if (audio == null) skipped.Add($"{label} (audio codec not supported in MP4 by Windows)");
+                    else _tracks.Add(audio);
+                    break;
+                case MkvTrack.Subtitle when t.CodecId is "S_TEXT/UTF8" or "S_TEXT/ASS" or "S_TEXT/SSA" or "S_TEXT/WEBVTT":
+                    _textTracks[t.Number] = t;
+                    subtitles.Add(new RemuxSubtitleTrack(t.Number, t.Name, t.Language, t.CodecId));
+                    break;
+                default:
+                    skipped.Add($"{label} (not supported by the remuxer)");
+                    break;
+            }
+        }
+        if (!_tracks.Any(t => t.IsVideo)) throw new NotSupportedException("no HEVC or AVC video track");
+
+        ReadFirstFrames();
+        _tracks.RemoveAll(t => !t.IsVideo && t.Entry is "ac-3" or "ec-3" && t.Config == null);
+        for (int i = 0; i < _tracks.Count; i++)
+        {
+            _tracks[i].Id = i + 1;
+            _byNumber[_tracks[i].Mkv.Number] = _tracks[i];
+        }
+        SubtitleTracks = subtitles;
+        SkippedTracks = skipped;
+
+        // Layout.
+        var clusters = mkv.Clusters;
+        var head = new BoxWriter();
+        WriteFtyp(head);
+        WriteMoov(head);
+        long headWithoutSidx = head.Position;
+        _slotStart = new long[clusters.Count + 1];
+        long first = clusters[0].Offset;
+        // Slot positions don't depend on the sidx size, only on where the slots start: compute them after the sidx.
+        var slotSizes = new long[clusters.Count];
+        for (int i = 0; i < clusters.Count; i++)
+        {
+            long start = 2 * (clusters[i].Offset - first) + i * SlotPadding;
+            long end = i + 1 < clusters.Count
+                ? 2 * (clusters[i + 1].Offset - first) + (i + 1) * SlotPadding
+                : 2 * (clusters[i].Offset + clusters[i].Size - first) + (i + 1) * SlotPadding;
+            slotSizes[i] = end - start;
+        }
+        if (clusters.Count <= ushort.MaxValue && slotSizes.All(s => s < int.MaxValue)) WriteSidx(head, slotSizes);
+        _head = head.ToArray();
+        long h = _head.Length;
+        for (int i = 0; i < clusters.Count; i++)
+            _slotStart[i] = h + 2 * (clusters[i].Offset - first) + i * SlotPadding;
+        _slotStart[clusters.Count] = _slotStart[clusters.Count - 1] + slotSizes[^1];
+
+        var tail = new BoxWriter();
+        WriteMfra(tail);
+        _tail = tail.ToArray();
+
+        var video0 = _tracks[0];
+        string dv = video0.Mkv.DvConfig != null
+            ? $", Dolby Vision profile {video0.Mkv.DvConfig[2] >> 1} ({FourCC(video0.Mkv.DvConfigType)})"
+            : "";
+        Description = $"{video0.Entry}{dv}, {_tracks.Count - 1} audio, {subtitles.Count} text subtitle track(s)";
+        AppLog.Write($"remux: {Description}; timescale {_timescale}; {clusters.Count} clusters; " +
+            $"virtual size {Length:N0} bytes; head {_head.Length:N0}; skipped: {string.Join("; ", skipped)}");
+    }
+
+    // ---------------------------------------------------------------- tracks
+
+    private OutTrack? CreateVideoTrack(MkvTrack t)
+    {
+        if (t.CodecPrivate == null || t.CodecPrivate.Length < 7) return null;
+        string entry;
+        if (t.CodecId == "V_MPEGH/ISO/HEVC")
+        {
+            entry = "hvc1";
+            if (t.DvConfig is { Length: >= 5 } dv)
+            {
+                int profile = dv[2] >> 1, compat = dv[4] >> 4;
+                // No HDR10/SDR-compatible base layer (profile 5): the track is only decodable as Dolby Vision.
+                if (profile == 5 || compat == 0) entry = "dvh1";
+            }
+            var forced = Environment.GetEnvironmentVariable("DVPLAYER_DV_SAMPLE_ENTRY");
+            if (forced is "hvc1" or "hev1" or "dvh1" or "dvhe") entry = forced;
+        }
+        else if (t.CodecId == "V_MPEG4/ISO/AVC") entry = "avc1";
+        else return null;
+
+        return new OutTrack
+        {
+            Mkv = t,
+            IsVideo = true,
+            Entry = entry,
+            FrameTicks = t.DefaultDurationNs > 0 ? t.DefaultDurationNs * (double)_timescale / 1e9 : 0,
+        };
+    }
+
+    private OutTrack? CreateAudioTrack(MkvTrack t)
+    {
+        var o = new OutTrack { Mkv = t };
+        double rate = t.SampleRate > 0 ? t.SampleRate : 48000;
+        int samplesPerFrame;
+        if (t.CodecId.StartsWith("A_AAC", StringComparison.Ordinal))
+        {
+            o.Entry = "mp4a";
+            o.ObjectType = 0x40;
+            o.Config = t.CodecPrivate is { Length: >= 2 } ? t.CodecPrivate : AudioConfig.AacConfig(t.CodecId, rate, t.Channels);
+            samplesPerFrame = 1024;
+        }
+        else if (t.CodecId == "A_MPEG/L3")
+        {
+            o.Entry = "mp4a";
+            o.ObjectType = 0x6B;
+            samplesPerFrame = 1152;
+        }
+        else if (t.CodecId == "A_AC3") { o.Entry = "ac-3"; samplesPerFrame = 1536; }
+        else if (t.CodecId == "A_EAC3") { o.Entry = "ec-3"; samplesPerFrame = 1536; }
+        else return null;
+
+        o.FrameTicks = t.DefaultDurationNs > 0
+            ? t.DefaultDurationNs * (double)_timescale / 1e9
+            : samplesPerFrame / rate * _timescale;
+        return o;
+    }
+
+    /// <summary>
+    /// Reads the first cluster(s): AC-3 and E-AC-3 need a few header fields from their first frame, and the
+    /// earliest timestamp (audio often starts slightly before 0 because of encoder priming) sets the time shift.
+    /// </summary>
+    private void ReadFirstFrames()
+    {
+        var pending = _tracks.Where(t => t.Entry is "ac-3" or "ec-3").ToDictionary(t => t.Mkv.Number);
+        long earliest = 0;
+        for (int c = 0; c < _mkv.Clusters.Count && c < 64 && (c == 0 || pending.Count > 0); c++)
+        {
+            foreach (var f in _mkv.ReadFrames(c))
+            {
+                if (_tracks.Any(t => t.Mkv.Number == f.Track)) earliest = Math.Min(earliest, f.Timestamp);
+                if (!pending.TryGetValue(f.Track, out var t)) continue;
+                if (t.Entry == "ac-3") t.Config = AudioConfig.Dac3(f.Data);
+                else
+                {
+                    t.Config = AudioConfig.Dec3(f.Data);
+                    if (t.Mkv.DefaultDurationNs == 0)
+                        t.FrameTicks = AudioConfig.Eac3SamplesPerFrame(f.Data) / (t.Mkv.SampleRate > 0 ? t.Mkv.SampleRate : 48000) * _timescale;
+                }
+                pending.Remove(f.Track);
+            }
+        }
+        _shift = -earliest;
+    }
+
+    // ---------------------------------------------------------------- header boxes
+
+    /// <summary>A Matroska timestamp (in timestamp units, before the shift) in MP4 ticks.</summary>
+    private long Ticks(double units)
+    {
+        units += _shift;
+        return _unitTicks ? (long)Math.Round(units) : (long)Math.Round(units * _mkv.TimestampScale / 1000.0);
+    }
+
+    private long DurationTicks => Ticks(_mkv.Duration);
+
+    private static string FourCC(uint v) =>
+        Encoding.ASCII.GetString(new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v });
+
+    private static void WriteFtyp(BoxWriter w) => w.Box("ftyp", () =>
+    {
+        w.FourCC("mp42");
+        w.U32(1);
+        foreach (var brand in new[] { "isom", "mp42", "mp41", "iso6", "dby1" }) w.FourCC(brand);
+    });
+
+    private static readonly uint[] UnityMatrix = { 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000 };
+
+    private void WriteMoov(BoxWriter w) => w.Box("moov", () =>
+    {
+        long duration = DurationTicks;
+        w.FullBox("mvhd", 1, 0, () =>
+        {
+            w.U64(0); w.U64(0); w.U32(_timescale); w.U64(duration);
+            w.U32(0x00010000); w.U16(0x0100); w.Zeros(10);
+            foreach (var m in UnityMatrix) w.U32(m);
+            w.Zeros(24);
+            w.U32(_tracks.Count + 1);
+        });
+        foreach (var t in _tracks) WriteTrak(w, t, duration);
+        w.Box("mvex", () =>
+        {
+            w.FullBox("mehd", 1, 0, () => w.U64(duration));
+            foreach (var t in _tracks)
+                w.FullBox("trex", 0, 0, () => { w.U32(t.Id); w.U32(1); w.U32(0); w.U32(0); w.U32(0); });
+        });
+    });
+
+    private void WriteTrak(BoxWriter w, OutTrack t, long duration) => w.Box("trak", () =>
+    {
+        var m = t.Mkv;
+        w.FullBox("tkhd", 1, 3, () =>
+        {
+            w.U64(0); w.U64(0); w.U32(t.Id); w.U32(0); w.U64(duration); w.Zeros(8);
+            w.U16(0);                  // layer
+            w.U16(t.IsVideo ? 0 : 1);  // alternate_group: the audio tracks are alternatives
+            w.U16(t.IsVideo ? 0 : 0x0100);
+            w.U16(0);
+            foreach (var x in UnityMatrix) w.U32(x);
+            int width = m.PixelWidth, height = m.PixelHeight;
+            if (t.IsVideo && m.DisplayWidth > 0 && m.DisplayHeight > 0 && height > 0)
+                width = (int)Math.Round(height * (double)m.DisplayWidth / m.DisplayHeight);
+            w.U32(t.IsVideo ? (uint)width << 16 : 0);
+            w.U32(t.IsVideo ? (uint)height << 16 : 0);
+        });
+        w.Box("mdia", () =>
+        {
+            w.FullBox("mdhd", 1, 0, () =>
+            {
+                w.U64(0); w.U64(0); w.U32(_timescale); w.U64(duration);
+                w.U16(PackLanguage(m.Language)); w.U16(0);
+            });
+            w.FullBox("hdlr", 0, 0, () =>
+            {
+                w.U32(0); w.FourCC(t.IsVideo ? "vide" : "soun"); w.Zeros(12);
+                w.Bytes(Encoding.UTF8.GetBytes(m.Name ?? (t.IsVideo ? "Video" : "Audio"))); w.U8(0);
+            });
+            w.Box("minf", () =>
+            {
+                if (t.IsVideo) w.FullBox("vmhd", 0, 1, () => w.Zeros(8));
+                else w.FullBox("smhd", 0, 0, () => w.Zeros(4));
+                w.Box("dinf", () => w.FullBox("dref", 0, 0, () => { w.U32(1); w.FullBox("url ", 0, 1, () => { }); }));
+                w.Box("stbl", () =>
+                {
+                    w.FullBox("stsd", 0, 0, () =>
+                    {
+                        w.U32(1);
+                        if (t.IsVideo) WriteVideoEntry(w, t); else WriteAudioEntry(w, t);
+                    });
+                    w.FullBox("stts", 0, 0, () => w.U32(0));
+                    w.FullBox("stsc", 0, 0, () => w.U32(0));
+                    w.FullBox("stsz", 0, 0, () => { w.U32(0); w.U32(0); });
+                    w.FullBox("stco", 0, 0, () => w.U32(0));
+                });
+            });
+        });
+        if (!string.IsNullOrEmpty(m.Name)) // the track title, where Windows looks for it
+            w.Box("udta", () => w.Box("name", () => w.Bytes(Encoding.UTF8.GetBytes(m.Name))));
+    });
+
+    private static void WriteVideoEntry(BoxWriter w, OutTrack t) => w.Box(t.Entry, () =>
+    {
+        var m = t.Mkv;
+        w.Zeros(6); w.U16(1);           // reserved, data_reference_index
+        w.Zeros(16);                    // pre_defined, reserved
+        w.U16(m.PixelWidth); w.U16(m.PixelHeight);
+        w.U32(0x00480000); w.U32(0x00480000); w.U32(0);
+        w.U16(1);                       // frame_count
+        w.Zeros(32);                    // compressorname
+        w.U16(0x18); w.U16(0xFFFF);
+        w.Box(m.CodecId == "V_MPEG4/ISO/AVC" ? "avcC" : "hvcC", () => w.Bytes(m.CodecPrivate));
+        if (m.DvConfig != null) w.Box(FourCC(m.DvConfigType), () => w.Bytes(m.DvConfig));
+        if (m.Primaries != null || m.Transfer != null || m.Matrix != null)
+        {
+            w.Box("colr", () =>
+            {
+                w.FourCC("nclx");
+                w.U16(m.Primaries ?? 2); w.U16(m.Transfer ?? 2); w.U16(m.Matrix ?? 2);
+                w.U8(m.Range == 2 ? 0x80 : 0);
+            });
+        }
+        if (m.Mastering is { } md && md[8] > 0)
+        {
+            static int C(double v) => (int)Math.Round(Math.Clamp(v, 0, 1.3) * 50000);
+            w.Box("mdcv", () =>
+            {
+                w.U16(C(md[2])); w.U16(C(md[3])); // G
+                w.U16(C(md[4])); w.U16(C(md[5])); // B
+                w.U16(C(md[0])); w.U16(C(md[1])); // R
+                w.U16(C(md[6])); w.U16(C(md[7])); // white point
+                w.U32((uint)Math.Round(md[8] * 10000)); w.U32((uint)Math.Round(md[9] * 10000));
+            });
+        }
+        if (m.MaxCll != null || m.MaxFall != null)
+            w.Box("clli", () => { w.U16(m.MaxCll ?? 0); w.U16(m.MaxFall ?? 0); });
+    });
+
+    private static void WriteAudioEntry(BoxWriter w, OutTrack t) => w.Box(t.Entry, () =>
+    {
+        var m = t.Mkv;
+        int rate = (int)Math.Round(m.SampleRate > 0 ? m.SampleRate : 48000);
+        w.Zeros(6); w.U16(1); w.Zeros(8);
+        w.U16(Math.Max(1, m.Channels)); w.U16(16); w.U16(0); w.U16(0);
+        w.U32(rate < 65536 ? (uint)rate << 16 : 0);
+        switch (t.Entry)
+        {
+            case "ac-3": w.Box("dac3", () => w.Bytes(t.Config)); break;
+            case "ec-3": w.Box("dec3", () => w.Bytes(t.Config)); break;
+            default: WriteEsds(w, t.ObjectType, t.Config); break;
+        }
+    });
+
+    private static void WriteEsds(BoxWriter w, int objectType, byte[]? dsi) => w.FullBox("esds", 0, 0, () =>
+    {
+        int dsiLen = dsi == null ? 0 : 2 + dsi.Length;
+        int decLen = 13 + dsiLen;
+        int esLen = 3 + 2 + decLen + 3;
+        w.U8(0x03); w.U8(esLen); w.U16(0); w.U8(0);
+        w.U8(0x04); w.U8(decLen); w.U8(objectType); w.U8(0x15); w.U24(0); w.U32(0); w.U32(0);
+        if (dsi != null) { w.U8(0x05); w.U8(dsi.Length); w.Bytes(dsi); }
+        w.U8(0x06); w.U8(1); w.U8(0x02);
+    });
+
+    private static readonly Dictionary<string, string> BibliographicToTerminology = new()
+    {
+        ["fre"] = "fra", ["ger"] = "deu", ["rum"] = "ron", ["dut"] = "nld", ["chi"] = "zho", ["cze"] = "ces",
+        ["gre"] = "ell", ["per"] = "fas", ["slo"] = "slk", ["ice"] = "isl", ["mac"] = "mkd", ["may"] = "msa",
+        ["alb"] = "sqi", ["arm"] = "hye", ["baq"] = "eus", ["bur"] = "mya", ["geo"] = "kat", ["wel"] = "cym",
+    };
+
+    private static int PackLanguage(string language)
+    {
+        var code = (language ?? "und").ToLowerInvariant();
+        if (BibliographicToTerminology.TryGetValue(code, out var t)) code = t;
+        if (code.Length != 3 || code.Any(c => c < 'a' || c > 'z')) code = "und";
+        return ((code[0] - 0x60) << 10) | ((code[1] - 0x60) << 5) | (code[2] - 0x60);
+    }
+
+    /// <summary>Segment index: lets the MP4 reader find any cluster's fragment without walking the file.</summary>
+    private void WriteSidx(BoxWriter w, long[] slotSizes)
+    {
+        var clusters = _mkv.Clusters;
+        var keyClusters = _mkv.Cues.Select(c => c.ClusterOffset).ToHashSet();
+        w.FullBox("sidx", 1, 0, () =>
+        {
+            w.U32(_tracks[0].Id);
+            w.U32(_timescale);
+            w.U64(Ticks(clusters[0].Timestamp));
+            w.U64(0); // first_offset: the first fragment follows directly
+            w.U16(0);
+            w.U16(clusters.Count);
+            for (int i = 0; i < clusters.Count; i++)
+            {
+                long next = i + 1 < clusters.Count ? clusters[i + 1].Timestamp : (long)Math.Max(_mkv.Duration, clusters[i].Timestamp);
+                long duration = Math.Max(0, Ticks(next) - Ticks(clusters[i].Timestamp));
+                bool sap = keyClusters.Count == 0 || keyClusters.Contains(clusters[i].Offset);
+                w.U32((uint)slotSizes[i] & 0x7FFFFFFF);
+                w.U32((uint)Math.Min(duration, uint.MaxValue));
+                w.U32(sap ? 0x90000000u : 0u); // starts_with_SAP, SAP_type 1
+            }
+        });
+    }
+
+    /// <summary>Movie fragment random access: the time of each key frame and where its fragment starts.</summary>
+    private void WriteMfra(BoxWriter w)
+    {
+        var clusterIndex = new Dictionary<long, int>();
+        for (int i = 0; i < _mkv.Clusters.Count; i++) clusterIndex[_mkv.Clusters[i].Offset] = i;
+        var entries = new List<(long Time, long Offset)>();
+        foreach (var (time, offset) in _mkv.Cues)
+            if (clusterIndex.TryGetValue(offset, out int i)) entries.Add((Ticks(time), _slotStart[i]));
+        if (entries.Count == 0)
+            for (int i = 0; i < _mkv.Clusters.Count; i++) entries.Add((Ticks(_mkv.Clusters[i].Timestamp), _slotStart[i]));
+        entries = entries.DistinctBy(e => e.Offset).OrderBy(e => e.Offset).ToList();
+
+        long start = w.Position;
+        w.Box("mfra", () =>
+        {
+            w.FullBox("tfra", 1, 0, () =>
+            {
+                w.U32(_tracks[0].Id);
+                w.U32(0); // 1-byte traf/trun/sample numbers
+                w.U32(entries.Count);
+                foreach (var (time, offset) in entries) { w.U64(time); w.U64(offset); w.U8(1); w.U8(1); w.U8(1); }
+            });
+            w.FullBox("mfro", 0, 0, () => w.U32((uint)(w.Position - start + 4)));
+        });
+    }
+
+    // ---------------------------------------------------------------- fragments
+
+    private sealed class Fragment
+    {
+        private readonly byte[] _header;                 // moof + mdat header
+        private readonly List<(byte[] Buf, int Off, int Len)> _segments;
+        private readonly long[] _segmentStart;
+        private readonly long _payload;
+        private readonly byte[] _free;                   // header of the padding box
+        private readonly long _slotSize;
+
+        public Fragment(byte[] header, List<(byte[] Buf, int Off, int Len)> segments, long slotSize)
+        {
+            _header = header;
+            _segments = segments;
+            _segmentStart = new long[segments.Count];
+            long p = 0;
+            for (int i = 0; i < segments.Count; i++) { _segmentStart[i] = p; p += segments[i].Len; }
+            _payload = p;
+            _slotSize = slotSize;
+            long rest = slotSize - header.Length - p;
+            if (rest < 0 || (rest > 0 && rest < 16)) throw new IOException("a remuxed fragment does not fit its slot");
+            var w = new BoxWriter();
+            if (rest > 0)
+            {
+                if (rest <= uint.MaxValue) { w.U32((uint)rest); w.FourCC("free"); }
+                else { w.U32(1); w.FourCC("free"); w.U64(rest); }
+            }
+            _free = w.ToArray();
+        }
+
+        public int ReadAt(long offset, Span<byte> dest)
+        {
+            if (offset >= _slotSize) return 0;
+            if (dest.Length > _slotSize - offset) dest = dest[..(int)(_slotSize - offset)];
+            if (offset < _header.Length)
+            {
+                int n = (int)Math.Min(dest.Length, _header.Length - offset);
+                _header.AsSpan((int)offset, n).CopyTo(dest);
+                return n;
+            }
+            long p = offset - _header.Length;
+            if (p < _payload)
+            {
+                int i = Array.BinarySearch(_segmentStart, p);
+                if (i < 0) i = ~i - 1;
+                var s = _segments[i];
+                int within = (int)(p - _segmentStart[i]);
+                int n = Math.Min(dest.Length, s.Len - within);
+                s.Buf.AsSpan(s.Off + within, n).CopyTo(dest);
+                return n;
+            }
+            p -= _payload;
+            if (p < _free.Length)
+            {
+                int n = (int)Math.Min(dest.Length, _free.Length - p);
+                _free.AsSpan((int)p, n).CopyTo(dest);
+                return n;
+            }
+            dest.Clear(); // padding
+            return dest.Length;
+        }
+    }
+
+    private Fragment GetFragment(int index)
+    {
+        for (int i = 0; i < _cache.Count; i++)
+        {
+            if (_cache[i].Index != index) continue;
+            var hit = _cache[i];
+            _cache.RemoveAt(i);
+            _cache.Add(hit);
+            return hit.Fragment;
+        }
+        var f = BuildFragment(index);
+        _cache.Add((index, f));
+        if (_cache.Count > CacheSize) _cache.RemoveAt(0);
+        return f;
+    }
+
+    private sealed class TrackRun
+    {
+        public required OutTrack Track;
+        public readonly List<MkvFrame> Frames = new();
+        public long BaseTime;
+        public long[] Durations = Array.Empty<long>();
+        public int[] Offsets = Array.Empty<int>();
+    }
+
+    private Fragment BuildFragment(int index)
+    {
+        long slotSize = _slotStart[index + 1] - _slotStart[index];
+        var frames = _mkv.ReadFrames(index);
+        EmitSubtitles(index, frames);
+
+        var runs = new Dictionary<ulong, TrackRun>();
+        foreach (var f in frames)
+        {
+            if (!_byNumber.TryGetValue(f.Track, out var t)) continue;
+            if (!runs.TryGetValue(f.Track, out var run)) runs[f.Track] = run = new TrackRun { Track = t };
+            run.Frames.Add(f);
+        }
+        var ordered = runs.Values.OrderBy(r => r.Track.Id).ToList();
+        if (ordered.Count == 0) return new Fragment(Array.Empty<byte>(), new(), slotSize);
+        foreach (var run in ordered) ComputeTiming(run);
+
+        var w = new BoxWriter();
+        var dataOffsetAt = new long[ordered.Count];
+        long moofStart = w.Position;
+        w.Box("moof", () =>
+        {
+            w.FullBox("mfhd", 0, 0, () => w.U32(index + 1));
+            for (int r = 0; r < ordered.Count; r++)
+            {
+                var run = ordered[r];
+                bool video = run.Track.IsVideo;
+                int rr = r;
+                w.Box("traf", () =>
+                {
+                    // default-base-is-moof; audio samples are all sync samples
+                    w.FullBox("tfhd", 0, video ? 0x020000u : 0x020020u, () =>
+                    {
+                        w.U32(run.Track.Id);
+                        if (!video) w.U32(0x02000000);
+                    });
+                    w.FullBox("tfdt", 1, 0, () => w.U64(run.BaseTime));
+                    // video: duration, size, flags, signed composition offset; audio: duration, size
+                    w.FullBox("trun", (byte)(video ? 1 : 0), video ? 0xF01u : 0x301u, () =>
+                    {
+                        w.U32(run.Frames.Count);
+                        dataOffsetAt[rr] = w.Position;
+                        w.I32(0);
+                        for (int i = 0; i < run.Frames.Count; i++)
+                        {
+                            w.U32((uint)Math.Clamp(run.Durations[i], 0, uint.MaxValue));
+                            w.U32(run.Frames[i].Length);
+                            if (video)
+                            {
+                                w.U32(run.Frames[i].Key ? 0x02000000u : 0x01010000u);
+                                w.I32(run.Offsets[i]);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        long moofSize = w.Position - moofStart;
+        long payload = ordered.Sum(r => r.Frames.Sum(f => (long)f.Length));
+        bool large = payload + 8 > uint.MaxValue;
+        long mdatHeader = large ? 16 : 8;
+        long before = 0;
+        for (int r = 0; r < ordered.Count; r++)
+        {
+            w.Patch32(dataOffsetAt[r], (uint)(moofSize + mdatHeader + before));
+            before += ordered[r].Frames.Sum(f => (long)f.Length);
+        }
+        if (large) { w.U32(1); w.FourCC("mdat"); w.U64(payload + 16); }
+        else { w.U32((uint)(payload + 8)); w.FourCC("mdat"); }
+
+        var segments = new List<(byte[] Buf, int Off, int Len)>();
+        foreach (var run in ordered)
+            foreach (var f in run.Frames)
+                segments.Add((f.Buffer, f.Offset, f.Length));
+        return new Fragment(w.ToArray(), segments, slotSize);
+    }
+
+    /// <summary>
+    /// Matroska stores presentation times in decode order; MP4 wants decode times plus composition offsets.
+    /// Within a cluster the decode times are the sorted presentation times, so composition = presentation exactly
+    /// (offsets may be negative: trun version 1).
+    /// </summary>
+    private void ComputeTiming(TrackRun run)
+    {
+        var t = run.Track;
+        int n = run.Frames.Count;
+        var pts = new long[n];
+        for (int i = 0; i < n; i++)
+        {
+            var f = run.Frames[i];
+            pts[i] = Ticks(f.Timestamp) + (long)Math.Round(f.LaceIndex * t.FrameTicks);
+        }
+        long[] dts = t.IsVideo ? pts.OrderBy(x => x).ToArray() : pts;
+
+        var durations = new long[n];
+        for (int i = 0; i + 1 < n; i++) durations[i] = Math.Max(0, dts[i + 1] - dts[i]);
+        long last = (long)Math.Round(t.FrameTicks);
+        if (last <= 0)
+        {
+            var positive = durations.Take(n - 1).Where(d => d > 0).OrderBy(d => d).ToList();
+            last = positive.Count > 0 ? positive[positive.Count / 2] : 1;
+        }
+        if (n > 0) durations[n - 1] = last;
+
+        run.BaseTime = Math.Max(0, dts[0]);
+        run.Durations = durations;
+        if (t.IsVideo)
+        {
+            run.Offsets = new int[n];
+            for (int i = 0; i < n; i++) run.Offsets[i] = (int)Math.Clamp(pts[i] - dts[i], int.MinValue, int.MaxValue);
+        }
+    }
+
+    private void EmitSubtitles(int index, List<MkvFrame> frames)
+    {
+        if (_textTracks.Count == 0 || !_subtitlesSent.Add(index) || SubtitleCue == null) return;
+        foreach (var f in frames)
+        {
+            if (!_textTracks.TryGetValue(f.Track, out var track)) continue;
+            string text = DecodeText(track.CodecId, f.Data);
+            if (text.Length == 0) continue;
+            long durationUnits = f.Duration > 0 ? f.Duration
+                : track.DefaultDurationNs > 0 ? (long)(track.DefaultDurationNs / _mkv.TimestampScale)
+                : (long)(3e9 / _mkv.TimestampScale);
+            var start = UnitsToTime(f.Timestamp + _shift);
+            try { SubtitleCue(f.Track, new SubCue(start, start + UnitsToTime(durationUnits), text)); } catch { }
+        }
+    }
+
+    private TimeSpan UnitsToTime(long units) => TimeSpan.FromTicks((long)(units * (double)_mkv.TimestampScale / 100));
+
+    private static string DecodeText(string codec, ReadOnlySpan<byte> data)
+    {
+        string s = Encoding.UTF8.GetString(data);
+        if (codec is "S_TEXT/ASS" or "S_TEXT/SSA")
+        {
+            // ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            var parts = s.Split(',', 9);
+            s = parts.Length == 9 ? parts[8] : s;
+            s = s.Replace("\\N", "\n").Replace("\\n", "\n").Replace("\\h", " ");
+        }
+        return SubtitleParser.CleanTags(s.Replace("\r", ""));
+    }
+
+    // ---------------------------------------------------------------- Stream
+
+    public override bool CanRead => true;
+    public override bool CanSeek => true;
+    public override bool CanWrite => false;
+    public override long Length => _slotStart[^1] + _tail.Length;
+
+    public override long Position
+    {
+        get { lock (_sync) return _position; }
+        set { lock (_sync) _position = Math.Clamp(value, 0, Length); }
+    }
+
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        lock (_sync)
+        {
+            _position = Math.Clamp(origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => _position + offset,
+                _ => Length + offset,
+            }, 0, Length);
+            return _position;
+        }
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+    public override int Read(Span<byte> dest)
+    {
+        lock (_sync)
+        {
+            int n = ReadAt(_position, dest);
+            _position += n;
+            return n;
+        }
+    }
+
+    /// <summary>Reads at a position without moving <see cref="Position"/>; safe to call from any thread.</summary>
+    public int ReadAt(long position, Span<byte> dest)
+    {
+        lock (_sync)
+        {
+            int total = 0;
+            while (dest.Length > 0 && position < Length)
+            {
+                int n = ReadPiece(position, dest);
+                if (n <= 0) break;
+                position += n;
+                total += n;
+                dest = dest[n..];
+            }
+            return total;
+        }
+    }
+
+    private int ReadPiece(long pos, Span<byte> dest)
+    {
+        if (pos < _head.Length)
+        {
+            int n = (int)Math.Min(dest.Length, _head.Length - pos);
+            _head.AsSpan((int)pos, n).CopyTo(dest);
+            return n;
+        }
+        long tailStart = _slotStart[^1];
+        if (pos >= tailStart)
+        {
+            long p = pos - tailStart;
+            int n = (int)Math.Min(dest.Length, _tail.Length - p);
+            if (n <= 0) return 0;
+            _tail.AsSpan((int)p, n).CopyTo(dest);
+            return n;
+        }
+        int i = Array.BinarySearch(_slotStart, 0, _slotStart.Length - 1, pos);
+        if (i < 0) i = ~i - 1;
+        return GetFragment(i).ReadAt(pos - _slotStart[i], dest);
+    }
+
+    public override void Flush() { }
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            lock (_sync)
+            {
+                _cache.Clear();
+                _mkv.Dispose();
+            }
+        base.Dispose(disposing);
+    }
+}

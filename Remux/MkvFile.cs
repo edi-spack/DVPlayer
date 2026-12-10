@@ -1,0 +1,453 @@
+using System.IO.Compression;
+using Microsoft.Win32.SafeHandles;
+
+namespace DVPlayer.Remux;
+
+internal sealed class MkvTrack
+{
+    public const int Video = 1, Audio = 2, Subtitle = 17;
+
+    public ulong Number;
+    public int Type;
+    public string CodecId = "";
+    public byte[]? CodecPrivate;
+    public string? Name;
+    public string Language = "eng";
+    public bool Enabled = true;
+    public bool Default = true;
+    public ulong DefaultDurationNs;
+
+    // video
+    public int PixelWidth, PixelHeight, DisplayWidth, DisplayHeight;
+    public int? Matrix, Range, Transfer, Primaries, MaxCll, MaxFall;
+    public double[]? Mastering; // Rx Ry Gx Gy Bx By Wx Wy Lmax Lmin
+    public uint DvConfigType;   // 'dvcC' / 'dvvC' / 'dvwC' as a big-endian FourCC, 0 if none
+    public byte[]? DvConfig;    // the Dolby Vision decoder configuration record
+
+    // audio
+    public double SampleRate = 8000;
+    public int Channels = 1;
+
+    // content encodings
+    public byte[]? StripHeader; // header stripping: these bytes were removed from the start of every frame
+    public bool Zlib;
+    public bool Encrypted;
+}
+
+internal readonly record struct MkvCluster(long Offset, long Size, long Timestamp);
+
+/// <summary>One frame from a block (a laced block yields several, with LaceIndex counting up).</summary>
+internal readonly record struct MkvFrame(ulong Track, long Timestamp, bool Key, byte[] Buffer, int Offset, int Length, long Duration, int LaceIndex)
+{
+    public ReadOnlySpan<byte> Data => Buffer.AsSpan(Offset, Length);
+}
+
+/// <summary>
+/// Reads the structure of a Matroska file without reading its media data: header, tracks, cues and the position
+/// and timestamp of every cluster (one small read per cluster). Cluster contents are read on demand.
+/// </summary>
+internal sealed class MkvFile : IDisposable
+{
+    private const uint IdEbml = 0x1A45DFA3, IdSegment = 0x18538067, IdInfo = 0x1549A966, IdTracks = 0x1654AE6B,
+        IdCues = 0x1C53BB6B, IdCluster = 0x1F43B675, IdTimestamp = 0xE7;
+
+    private readonly SafeFileHandle _file;
+
+    public long FileLength { get; }
+    public long SegmentDataStart { get; private set; }
+    public ulong TimestampScale { get; private set; } = 1_000_000; // ns per timestamp unit
+    public double Duration { get; private set; }                    // in timestamp units
+    public List<MkvTrack> Tracks { get; } = new();
+    public List<MkvCluster> Clusters { get; } = new();
+    /// <summary>Video key frames listed in Cues: (time in units, absolute cluster offset).</summary>
+    public List<(long Time, long ClusterOffset)> Cues { get; } = new();
+
+    private MkvFile(string path)
+    {
+        _file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+        FileLength = RandomAccess.GetLength(_file);
+    }
+
+    public void Dispose() => _file.Dispose();
+
+    public byte[] ReadAt(long offset, int count)
+    {
+        count = (int)Math.Max(0, Math.Min(count, FileLength - offset));
+        var buf = new byte[count];
+        int read = 0;
+        while (read < count)
+        {
+            int n = RandomAccess.Read(_file, buf.AsSpan(read), offset + read);
+            if (n <= 0) break;
+            read += n;
+        }
+        return read == count ? buf : buf[..read];
+    }
+
+    private (uint Id, long Size, int HeaderLength) ReadHeaderAt(long offset)
+    {
+        var b = ReadAt(offset, 12);
+        int idLen = Ebml.ReadId(b, out uint id);
+        if (idLen == 0) return (0, 0, 0);
+        int sizeLen = Ebml.ReadSize(b.AsSpan(idLen), out long size);
+        if (sizeLen == 0) return (0, 0, 0);
+        return (id, size, idLen + sizeLen);
+    }
+
+    public static MkvFile Open(string path)
+    {
+        var mkv = new MkvFile(path);
+        try
+        {
+            mkv.ReadStructure();
+            return mkv;
+        }
+        catch
+        {
+            mkv.Dispose();
+            throw;
+        }
+    }
+
+    private void ReadStructure()
+    {
+        var (id, size, hl) = ReadHeaderAt(0);
+        if (id != IdEbml) throw new InvalidDataException("not a Matroska file");
+        long pos = hl + size;
+
+        (id, size, hl) = ReadHeaderAt(pos);
+        if (id != IdSegment) throw new InvalidDataException("no Matroska segment");
+        SegmentDataStart = pos + hl;
+        long segEnd = size == Ebml.UnknownSize ? FileLength : Math.Min(FileLength, SegmentDataStart + size);
+
+        // Walk the top-level elements. Clusters are only indexed (one small read each).
+        pos = SegmentDataStart;
+        while (pos < segEnd)
+        {
+            (id, size, hl) = ReadHeaderAt(pos);
+            if (hl == 0) break;
+            if (size == Ebml.UnknownSize)
+            {
+                if (id == IdCluster) throw new NotSupportedException("clusters of unknown size (live-recorded files)");
+                size = segEnd - pos - hl;
+            }
+            long dataStart = pos + hl;
+            switch (id)
+            {
+                case IdInfo: ParseInfo(ReadAt(dataStart, (int)size)); break;
+                case IdTracks: ParseTracks(ReadAt(dataStart, (int)size)); break;
+                case IdCues when size < 64 * 1024 * 1024: ParseCues(ReadAt(dataStart, (int)size)); break;
+                case IdCluster: Clusters.Add(new MkvCluster(pos, hl + size, ReadClusterTimestamp(dataStart, size))); break;
+            }
+            pos = dataStart + size;
+        }
+        if (Clusters.Count == 0) throw new InvalidDataException("no clusters");
+        if (Duration <= 0) Duration = Clusters[^1].Timestamp;
+    }
+
+    private long ReadClusterTimestamp(long dataStart, long size)
+    {
+        var b = ReadAt(dataStart, (int)Math.Min(size, 64));
+        foreach (var e in Ebml.Children(b, 0, b.Length))
+            if (e.Id == IdTimestamp) return (long)Ebml.UInt(Ebml.Data(b, e));
+        // Timestamp is required to come first; fall back to reading the whole cluster.
+        b = ReadAt(dataStart, (int)size);
+        foreach (var e in Ebml.Children(b, 0, b.Length))
+            if (e.Id == IdTimestamp) return (long)Ebml.UInt(Ebml.Data(b, e));
+        return 0;
+    }
+
+    private void ParseInfo(byte[] b)
+    {
+        foreach (var e in Ebml.Children(b, 0, b.Length))
+        {
+            if (e.Id == 0x2AD7B1) TimestampScale = Math.Max(1, Ebml.UInt(Ebml.Data(b, e)));
+            else if (e.Id == 0x4489) Duration = Ebml.Float(Ebml.Data(b, e));
+        }
+    }
+
+    private void ParseCues(byte[] b)
+    {
+        var videoTracks = Tracks.Where(t => t.Type == MkvTrack.Video).Select(t => t.Number).ToHashSet();
+        foreach (var point in Ebml.Children(b, 0, b.Length))
+        {
+            if (point.Id != 0xBB) continue;
+            long time = -1;
+            foreach (var e in Ebml.Children(b, point.DataStart, point.End))
+            {
+                if (e.Id == 0xB3) time = (long)Ebml.UInt(Ebml.Data(b, e));
+                else if (e.Id == 0xB7)
+                {
+                    ulong track = 0;
+                    long cluster = -1;
+                    foreach (var p in Ebml.Children(b, e.DataStart, e.End))
+                    {
+                        if (p.Id == 0xF7) track = Ebml.UInt(Ebml.Data(b, p));
+                        else if (p.Id == 0xF1) cluster = (long)Ebml.UInt(Ebml.Data(b, p));
+                    }
+                    if (time >= 0 && cluster >= 0 && (videoTracks.Count == 0 || videoTracks.Contains(track)))
+                        Cues.Add((time, SegmentDataStart + cluster));
+                }
+            }
+        }
+    }
+
+    private void ParseTracks(byte[] b)
+    {
+        foreach (var entry in Ebml.Children(b, 0, b.Length))
+        {
+            if (entry.Id != 0xAE) continue;
+            var t = new MkvTrack();
+            foreach (var e in Ebml.Children(b, entry.DataStart, entry.End))
+            {
+                var d = Ebml.Data(b, e);
+                switch (e.Id)
+                {
+                    case 0xD7: t.Number = Ebml.UInt(d); break;
+                    case 0x83: t.Type = (int)Ebml.UInt(d); break;
+                    case 0x86: t.CodecId = Ebml.String(d); break;
+                    case 0x63A2: t.CodecPrivate = d.ToArray(); break;
+                    case 0x536E: t.Name = Ebml.String(d); break;
+                    case 0x22B59C: t.Language = Ebml.String(d); break;
+                    case 0xB9: t.Enabled = Ebml.UInt(d) != 0; break;
+                    case 0x88: t.Default = Ebml.UInt(d) != 0; break;
+                    case 0x23E383: t.DefaultDurationNs = Ebml.UInt(d); break;
+                    case 0xE0: ParseVideo(b, e, t); break;
+                    case 0xE1: ParseAudio(b, e, t); break;
+                    case 0x6D80: ParseEncodings(b, e, t); break;
+                    case 0x41E4: ParseBlockAdditionMapping(b, e, t); break;
+                }
+            }
+            Tracks.Add(t);
+        }
+    }
+
+    private static void ParseVideo(byte[] b, Ebml.Element video, MkvTrack t)
+    {
+        foreach (var e in Ebml.Children(b, video.DataStart, video.End))
+        {
+            var d = Ebml.Data(b, e);
+            switch (e.Id)
+            {
+                case 0xB0: t.PixelWidth = (int)Ebml.UInt(d); break;
+                case 0xBA: t.PixelHeight = (int)Ebml.UInt(d); break;
+                case 0x54B0: t.DisplayWidth = (int)Ebml.UInt(d); break;
+                case 0x54BA: t.DisplayHeight = (int)Ebml.UInt(d); break;
+                case 0x55B0: ParseColour(b, e, t); break;
+            }
+        }
+    }
+
+    private static void ParseColour(byte[] b, Ebml.Element colour, MkvTrack t)
+    {
+        foreach (var e in Ebml.Children(b, colour.DataStart, colour.End))
+        {
+            var d = Ebml.Data(b, e);
+            switch (e.Id)
+            {
+                case 0x55B1: t.Matrix = (int)Ebml.UInt(d); break;
+                case 0x55B9: t.Range = (int)Ebml.UInt(d); break;
+                case 0x55BA: t.Transfer = (int)Ebml.UInt(d); break;
+                case 0x55BB: t.Primaries = (int)Ebml.UInt(d); break;
+                case 0x55BC: t.MaxCll = (int)Ebml.UInt(d); break;
+                case 0x55BD: t.MaxFall = (int)Ebml.UInt(d); break;
+                case 0x55D0:
+                    var m = new double[10];
+                    bool any = false;
+                    foreach (var x in Ebml.Children(b, e.DataStart, e.End))
+                    {
+                        int i = x.Id switch
+                        {
+                            0x55D1 => 0, 0x55D2 => 1, 0x55D3 => 2, 0x55D4 => 3, 0x55D5 => 4,
+                            0x55D6 => 5, 0x55D7 => 6, 0x55D8 => 7, 0x55D9 => 8, 0x55DA => 9, _ => -1,
+                        };
+                        if (i < 0) continue;
+                        m[i] = Ebml.Float(Ebml.Data(b, x));
+                        any = true;
+                    }
+                    if (any) t.Mastering = m;
+                    break;
+            }
+        }
+    }
+
+    private static void ParseAudio(byte[] b, Ebml.Element audio, MkvTrack t)
+    {
+        foreach (var e in Ebml.Children(b, audio.DataStart, audio.End))
+        {
+            var d = Ebml.Data(b, e);
+            if (e.Id == 0xB5) t.SampleRate = Ebml.Float(d);
+            else if (e.Id == 0x9F) t.Channels = (int)Ebml.UInt(d);
+        }
+    }
+
+    private static void ParseEncodings(byte[] b, Ebml.Element encodings, MkvTrack t)
+    {
+        foreach (var enc in Ebml.Children(b, encodings.DataStart, encodings.End))
+        {
+            if (enc.Id != 0x6240) continue;
+            ulong type = 0;
+            foreach (var e in Ebml.Children(b, enc.DataStart, enc.End))
+            {
+                if (e.Id == 0x5033) type = Ebml.UInt(Ebml.Data(b, e));
+                else if (e.Id == 0x5035) t.Encrypted = true; // ContentEncryption
+                else if (e.Id == 0x5034)
+                {
+                    ulong algo = 0;
+                    byte[]? settings = null;
+                    foreach (var c in Ebml.Children(b, e.DataStart, e.End))
+                    {
+                        if (c.Id == 0x4254) algo = Ebml.UInt(Ebml.Data(b, c));
+                        else if (c.Id == 0x4255) settings = Ebml.Data(b, c).ToArray();
+                    }
+                    if (algo == 3) t.StripHeader = settings ?? Array.Empty<byte>();
+                    else if (algo == 0) t.Zlib = true;
+                    else t.Encrypted = true; // bzlib / lzo1x: not supported, treat like an unreadable track
+                }
+            }
+            if (type == 1) t.Encrypted = true;
+        }
+    }
+
+    private static void ParseBlockAdditionMapping(byte[] b, Ebml.Element mapping, MkvTrack t)
+    {
+        uint type = 0;
+        byte[]? extra = null;
+        foreach (var e in Ebml.Children(b, mapping.DataStart, mapping.End))
+        {
+            if (e.Id == 0x41E7) type = (uint)Ebml.UInt(Ebml.Data(b, e));
+            else if (e.Id == 0x41ED) extra = Ebml.Data(b, e).ToArray();
+        }
+        // 'dvcC', 'dvvC', 'dvwC': Dolby Vision configuration record, stored exactly as in the MP4 box.
+        if (extra != null && (type == 0x64766343 || type == 0x64767643 || type == 0x64767743))
+        {
+            t.DvConfigType = type;
+            t.DvConfig = extra;
+        }
+    }
+
+    // ---------------------------------------------------------------- cluster contents
+
+    /// <summary>Reads a whole cluster and splits it into frames, in file order.</summary>
+    public List<MkvFrame> ReadFrames(int clusterIndex)
+    {
+        var c = Clusters[clusterIndex];
+        if (c.Size > int.MaxValue) throw new NotSupportedException("cluster larger than 2 GB");
+        var buf = ReadAt(c.Offset, (int)c.Size);
+        var frames = new List<MkvFrame>();
+        var tracks = Tracks.ToDictionary(t => t.Number);
+
+        // The cluster element itself: skip its header.
+        int idLen = Ebml.ReadId(buf, out _);
+        int sizeLen = Ebml.ReadSize(buf.AsSpan(idLen), out _);
+        int start = idLen + sizeLen;
+        long clusterTs = c.Timestamp;
+
+        foreach (var e in Ebml.Children(buf, start, buf.Length))
+        {
+            if (e.Id == IdTimestamp) clusterTs = (long)Ebml.UInt(Ebml.Data(buf, e));
+            else if (e.Id == 0xA3) ParseBlock(buf, e.DataStart, e.DataLength, clusterTs, simple: true, hasReference: false, duration: -1, tracks, frames);
+            else if (e.Id == 0xA0)
+            {
+                Ebml.Element? block = null;
+                bool hasRef = false;
+                long duration = -1;
+                foreach (var g in Ebml.Children(buf, e.DataStart, e.End))
+                {
+                    if (g.Id == 0xA1) block = g;
+                    else if (g.Id == 0xFB) hasRef = true;
+                    else if (g.Id == 0x9B) duration = (long)Ebml.UInt(Ebml.Data(buf, g));
+                }
+                if (block is { } bl) ParseBlock(buf, bl.DataStart, bl.DataLength, clusterTs, simple: false, hasRef, duration, tracks, frames);
+            }
+        }
+        return frames;
+    }
+
+    private static void ParseBlock(byte[] buf, int start, int length, long clusterTs, bool simple, bool hasReference, long duration,
+        Dictionary<ulong, MkvTrack> tracks, List<MkvFrame> frames)
+    {
+        int end = start + length;
+        int n = Ebml.ReadSize(buf.AsSpan(start, length), out long trackNumber);
+        if (n == 0 || start + n + 3 > end) return;
+        int p = start + n;
+        short rel = (short)((buf[p] << 8) | buf[p + 1]);
+        byte flags = buf[p + 2];
+        p += 3;
+        bool key = simple ? (flags & 0x80) != 0 : !hasReference;
+        long ts = clusterTs + rel;
+        tracks.TryGetValue((ulong)trackNumber, out var track);
+
+        int lacing = (flags >> 1) & 3;
+        if (lacing == 0)
+        {
+            AddFrame(track, (ulong)trackNumber, ts, key, buf, p, end - p, duration, 0, frames);
+            return;
+        }
+
+        int count = buf[p++] + 1;
+        var sizes = new int[count];
+        int known = 0;
+        switch (lacing)
+        {
+            case 1: // Xiph
+                for (int i = 0; i < count - 1; i++)
+                {
+                    int s = 0, v;
+                    do { v = buf[p++]; s += v; } while (v == 255);
+                    sizes[i] = s;
+                    known += s;
+                }
+                break;
+            case 3: // EBML
+            {
+                int len = Ebml.ReadSize(buf.AsSpan(p, end - p), out long first);
+                p += len;
+                sizes[0] = (int)first;
+                known = sizes[0];
+                for (int i = 1; i < count - 1; i++)
+                {
+                    len = Ebml.ReadSize(buf.AsSpan(p, end - p), out long raw);
+                    p += len;
+                    long delta = raw - ((1L << (7 * len - 1)) - 1);
+                    sizes[i] = (int)(sizes[i - 1] + delta);
+                    known += sizes[i];
+                }
+                break;
+            }
+            case 2: // fixed
+                for (int i = 0; i < count - 1; i++) { sizes[i] = (end - p) / count; known += sizes[i]; }
+                break;
+        }
+        sizes[count - 1] = end - p - known;
+
+        for (int i = 0; i < count; i++)
+        {
+            if (sizes[i] < 0 || p + sizes[i] > end) return;
+            AddFrame(track, (ulong)trackNumber, ts, key, buf, p, sizes[i], i == 0 ? duration : -1, i, frames);
+            p += sizes[i];
+        }
+    }
+
+    private static void AddFrame(MkvTrack? track, ulong number, long ts, bool key, byte[] buf, int offset, int length, long duration,
+        int laceIndex, List<MkvFrame> frames)
+    {
+        if (track?.StripHeader is { } strip)
+        {
+            var data = new byte[strip.Length + length];
+            strip.CopyTo(data, 0);
+            Buffer.BlockCopy(buf, offset, data, strip.Length, length);
+            frames.Add(new MkvFrame(number, ts, key, data, 0, data.Length, duration, laceIndex));
+        }
+        else if (track?.Zlib == true)
+        {
+            using var input = new MemoryStream(buf, offset, length);
+            using var z = new ZLibStream(input, CompressionMode.Decompress);
+            using var output = new MemoryStream();
+            z.CopyTo(output);
+            var data = output.ToArray();
+            frames.Add(new MkvFrame(number, ts, key, data, 0, data.Length, duration, laceIndex));
+        }
+        else frames.Add(new MkvFrame(number, ts, key, buf, offset, length, duration, laceIndex));
+    }
+}

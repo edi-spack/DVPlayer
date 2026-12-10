@@ -33,20 +33,40 @@ Subtitle files next to the video whose names start with the video's name are lis
 Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
 
 ## Dolby Vision and HDR: what Windows does
-- **Windows applies Dolby Vision only to MP4 files.** For Dolby Vision in MKV, Windows' MKV reader passes
-  only the base layer on (e.g. HDR10 for profile 8.1), and the Dolby Vision plugin is never loaded. Media Player
-  and Movies & TV behave the same way. To get Dolby Vision, remux the MKV to MP4.
+- **Windows applies Dolby Vision only to MP4 files.** Its MKV reader passes on only the base layer (e.g. HDR10 for
+  profile 8.1) and never loads the Dolby Vision plugin. So DV Player **remuxes MKV files to MP4 on the fly, in memory**:
+  Windows reads a virtual fragmented MP4 built from the MKV while it plays (see "MKV remuxing" below), its MP4 reader
+  loads the Dolby Vision plugin, and the picture is the same as for the file remuxed to MP4 by other tools.
 - The "Dolby Vision" logo at the start of playback is drawn by Windows' Dolby Vision component, not by the app,
   so it appears in DV Player too for DV MP4 files.
 - If Windows' "Use HDR" setting is off, DV Player switches it on when HDR or Dolby Vision video goes
   fullscreen, and switches it off again when fullscreen ends or the player closes, like Media Player.
   If HDR is already on, DV Player leaves the setting alone.
 
+## MKV remuxing
+- Nothing is converted ahead of time and no temporary file is written. When the MKV is opened, DV Player reads its
+  header, track list, cues and the position of every cluster (one small read per cluster). Each cluster becomes one
+  MP4 fragment (`moof` + `mdat`) only when Windows reads that part of the virtual MP4, and frames are copied unchanged.
+- The Dolby Vision configuration record (`dvcC`/`dvvC` in the MKV's BlockAdditionMapping) goes into the MP4 sample
+  description, next to `hvcC`; the per-frame Dolby Vision metadata (RPU) travels inside the HEVC frames. Profile 8 uses
+  the `hvc1` sample entry, profile 5 `dvh1` (override with `DVPLAYER_DV_SAMPLE_ENTRY=hvc1|hev1|dvh1|dvhe`). HDR10
+  colour, mastering display and light level metadata are copied into `colr`, `mdcv` and `clli`.
+- Carried over: the first HEVC or AVC video track; AAC, AC-3, E-AC-3 and MP3 audio; text subtitles (SRT, ASS/SSA,
+  WebVTT), which DV Player reads itself and draws like other subtitles, offset included.
+- Left out: DTS, TrueHD, FLAC, Opus and Vorbis audio (Windows has no decoder for most of them in MP4), and image
+  subtitles (PGS, VobSub). If the MKV can't be remuxed (no HEVC/AVC video, clusters of unknown size, encrypted), it is
+  played directly as before. Set `DVPLAYER_REMUX=0` to always play MKV files directly.
+- Opening a very large MKV from a hard disk takes a little longer than before, because of the cluster index.
+- Diagnostics: `DVPlayer.exe --remux input.mkv output.mp4` writes the virtual MP4 to a file (result in
+  `output.mp4.log`); `DVPlayer.exe --mf-transcode input.mkv output.mp4` lets Windows' media pipeline read it and
+  transcode it to H.264.
+
 ## Status line
 - **File:** what the file declares, read from its Dolby Vision configuration record (e.g. "Dolby Vision profile 8.1").
 - **Windows:** what Windows is doing with the video. Windows' playback API does not report Dolby Vision, so the
-  player shows "Dolby Vision active" when the file is a DV MP4 and Windows has loaded its Dolby Vision plugin;
-  for DV in MKV it names the base layer that is shown instead.
+  player shows "Dolby Vision active" when the file is a DV MP4 (or a remuxed DV MKV) and Windows has loaded its
+  Dolby Vision plugin; for DV in an MKV played directly it names the base layer that is shown instead.
+- "MKV remuxed to MP4 by DV Player" is shown while an MKV plays through the remuxer.
 
 ## How it works
 - `Windows.Media.Playback.MediaPlayer` handles demuxing (MKV/MP4), decoding, HDR and Dolby Vision.

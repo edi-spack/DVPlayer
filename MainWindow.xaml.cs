@@ -21,6 +21,7 @@ using Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI.Core;
 using WinRT.Interop;
+using DVPlayer.Remux;
 
 namespace DVPlayer;
 
@@ -63,7 +64,13 @@ public sealed partial class MainWindow : Window
     private string? _hdrSwitchedOn; // the display whose HDR setting DV Player turned on (and must turn off again)
     private bool _dialogOpen;
 
-    private sealed record Choice(string Text, int Embedded = -1, int External = -1)
+    // MKV files are remuxed to MP4 on the fly (see MkvToMp4Stream): Windows applies Dolby Vision only to MP4.
+    private MkvToMp4Stream? _remux;
+    private readonly ConcurrentQueue<(ulong Track, SubCue Cue)> _incomingRemuxCues = new();
+    private readonly Dictionary<ulong, List<SubCue>> _remuxCues = new();
+    private ulong _activeRemuxTrack;
+
+    private sealed record Choice(string Text, int Embedded = -1, int External = -1, ulong Remuxed = 0)
     {
         public override string ToString() => Text;
     }
@@ -135,6 +142,7 @@ public sealed partial class MainWindow : Window
         RestoreHdr();
         Video.SetMediaPlayer(null);
         _player.Dispose();
+        _remux?.Dispose();
     }
 
     // ------------------------------------------------------------------ helpers
@@ -201,6 +209,10 @@ public sealed partial class MainWindow : Window
             _player.Pause();
             _player.Source = null;
             _item = null;
+            _remux?.Dispose();
+            _remux = null;
+            _remuxCues.Clear();
+            while (_incomingRemuxCues.TryDequeue(out _)) { }
             path = Path.GetFullPath(path); // StorageFile rejects forward slashes
             _path = path;
             _externalSubs.Clear();
@@ -212,9 +224,8 @@ public sealed partial class MainWindow : Window
             OffsetBox.Value = 0;
             ResetTrackLists();
 
-            var file = await StorageFile.GetFileFromPathAsync(path);
-            if (_path != path) return; // another file was opened meanwhile
-            var source = MediaSource.CreateFromStorageFile(file);
+            var source = await CreateSourceAsync(path);
+            if (_path != path) { _remux?.Dispose(); _remux = null; return; } // another file was opened meanwhile
             var item = new MediaPlaybackItem(source);
             item.AudioTracksChanged += (_, _) => Ui(RefreshAudioTracks);
             item.TimedMetadataTracksChanged += (_, _) => Ui(RefreshSubtitleTracks);
@@ -244,6 +255,29 @@ public sealed partial class MainWindow : Window
         {
             await ShowMessageAsync("Could not open the file", ex.Message);
         }
+    }
+
+    /// <summary>
+    /// MKV: remux to MP4 in memory (set DVPLAYER_REMUX=0 to turn this off). Anything else, or an MKV the remuxer
+    /// can't handle: let Windows read the file directly.
+    /// </summary>
+    private async Task<MediaSource> CreateSourceAsync(string path)
+    {
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        if (ext is ".mkv" or ".mk3d" && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
+        {
+            string reason = "";
+            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, out reason));
+            if (remux != null)
+            {
+                remux.SubtitleCue += (track, cue) => _incomingRemuxCues.Enqueue((track, cue));
+                _remux = remux;
+                return MediaSource.CreateFromStream(new RemuxRandomAccessStream(remux), "video/mp4");
+            }
+            AppLog.Write($"remux not possible, playing the MKV directly: {reason}");
+        }
+        var file = await StorageFile.GetFileFromPathAsync(path);
+        return MediaSource.CreateFromStorageFile(file);
     }
 
     private void FindSidecarSubtitles(string mediaPath)
@@ -315,6 +349,7 @@ public sealed partial class MainWindow : Window
         var parts = new List<string>();
         if (_fileInfo.Length > 0) parts.Add("File: " + _fileInfo);
         if (_videoInfo.Length > 0) parts.Add("Windows: " + DescribeWindowsVideo());
+        if (_remux != null) parts.Add("MKV remuxed to MP4 by DV Player");
         StatusText.Text = parts.Count > 0 ? string.Join("   ·   ", parts) : "Opening…";
     }
 
@@ -334,7 +369,7 @@ public sealed partial class MainWindow : Window
     {
         if (_fileDv == null) return _videoInfo;
         string ext = Path.GetExtension(_path ?? "").ToLowerInvariant();
-        bool mp4 = ext is ".mp4" or ".m4v" or ".mov";
+        bool mp4 = ext is ".mp4" or ".m4v" or ".mov" || _remux != null;
         if (!mp4)
             return $"{_videoInfo}, {_fileDv.BaseLayer} (no Dolby Vision: Windows applies it only to MP4)";
         return DolbyVisionPluginLoaded()
@@ -437,7 +472,7 @@ public sealed partial class MainWindow : Window
         if (_updatingUi || _item == null) return;
         if (AudioBox.SelectedItem is Choice { Embedded: >= 0 } c)
             _item.AudioTracks.SelectedIndex = c.Embedded;
-        if (!AudioBox.IsDropDownOpen) FocusVideo();
+        if (!AudioBox.IsDropDownOpen) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
     }
 
     private static string Describe(int index, string? label, string? lang, string? name, string codec)
@@ -471,13 +506,16 @@ public sealed partial class MainWindow : Window
                 SubsBox.Items.Add(new Choice(name, Embedded: i));
             }
         }
+        if (_remux != null)
+            foreach (var t in _remux.SubtitleTracks)
+                SubsBox.Items.Add(new Choice(Describe((int)t.Number - 1, null, t.Language, t.Name, ""), Remuxed: t.Number));
         for (int i = 0; i < _externalSubs.Count; i++)
             SubsBox.Items.Add(new Choice($"File: {_externalSubs[i].Name}", External: i));
 
         int restore = 0;
         if (current != null)
             for (int i = 0; i < SubsBox.Items.Count; i++)
-                if (SubsBox.Items[i] is Choice c && c.Embedded == current.Embedded && c.External == current.External) restore = i;
+                if (SubsBox.Items[i] is Choice c && c.Embedded == current.Embedded && c.External == current.External && c.Remuxed == current.Remuxed) restore = i;
         SubsBox.SelectedIndex = restore;
         _updatingUi = false;
     }
@@ -486,7 +524,7 @@ public sealed partial class MainWindow : Window
     {
         if (_updatingUi) return;
         ApplySubtitleChoice(SubsBox.SelectedItem as Choice);
-        if (!SubsBox.IsDropDownOpen) FocusVideo();
+        if (!SubsBox.IsDropDownOpen) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
     }
 
     private void ClearActiveSubtitles()
@@ -498,6 +536,7 @@ public sealed partial class MainWindow : Window
             _activeTrack = null;
         }
         _activeTrackCueCount = 0;
+        _activeRemuxTrack = 0;
         ShowImageSubtitle(null);
         _cues.Clear();
         _images.Clear();
@@ -533,6 +572,14 @@ public sealed partial class MainWindow : Window
         else if (choice.External >= 0 && choice.External < _externalSubs.Count)
         {
             foreach (var c in _externalSubs[choice.External].Cues) _cues.Add(c);
+        }
+        else if (choice.Remuxed > 0)
+        {
+            // Lines arrive as the remuxer reads the file (a little ahead of playback); show what has been read so far.
+            _activeRemuxTrack = choice.Remuxed;
+            DrainRemuxCues();
+            if (_remuxCues.TryGetValue(choice.Remuxed, out var list))
+                foreach (var c in list) _cues.Add(c);
         }
         RenderSubtitles();
     }
@@ -626,6 +673,16 @@ public sealed partial class MainWindow : Window
             _activeTrackCueCount = count;
         }
         catch { }
+    }
+
+    private void DrainRemuxCues()
+    {
+        while (_incomingRemuxCues.TryDequeue(out var item))
+        {
+            if (!_remuxCues.TryGetValue(item.Track, out var list)) _remuxCues[item.Track] = list = new List<SubCue>();
+            list.Add(item.Cue);
+            if (item.Track == _activeRemuxTrack) _cues.Add(item.Cue);
+        }
     }
 
     private async void BrowseForSubtitles()
@@ -801,6 +858,7 @@ public sealed partial class MainWindow : Window
         while (_incomingCues.TryDequeue(out var cue)) _cues.Add(cue);
         while (_incomingImages.TryDequeue(out var img)) _images.Add(img);
         while (_exitedImages.TryDequeue(out var ex)) _images.SetEnd(ex.Start, ex.End);
+        DrainRemuxCues();
         HarvestTrackCues();
         RenderSubtitles();
 
@@ -886,6 +944,9 @@ public sealed partial class MainWindow : Window
     private void OnPlayClick(object sender, RoutedEventArgs e) { TogglePlay(); FocusVideo(); }
     private void OnFullscreenClick(object sender, RoutedEventArgs e) { ToggleFullscreen(); FocusVideo(); }
     private void OnLoadSubsClick(object sender, RoutedEventArgs e) => BrowseForSubtitles();
+    // The ComboBox focuses itself after closing; move focus afterwards so the shortcut keys work again.
+    private void OnDropDownClosed(object? sender, object e) =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
     private void OnVideoDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => ToggleFullscreen();
     private void OnOffsetChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {

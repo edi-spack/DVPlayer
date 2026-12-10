@@ -147,6 +147,7 @@
                 <TextBlock Grid.Column="1" Text="Audio" VerticalAlignment="Center" Margin="12,0,0,0"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 <ComboBox x:Name="AudioBox"
+                          DropDownClosed="OnDropDownClosed"
                           Grid.Column="2"
                           HorizontalAlignment="Stretch"
                           MinWidth="110"
@@ -156,6 +157,7 @@
                 <TextBlock Grid.Column="3" Text="Subs" VerticalAlignment="Center" Margin="8,0,0,0"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 <ComboBox x:Name="SubsBox"
+                          DropDownClosed="OnDropDownClosed"
                           Grid.Column="4"
                           HorizontalAlignment="Stretch"
                           MinWidth="110"
