@@ -61,7 +61,6 @@ public sealed partial class MainWindow : Window
     private NativeMethods.POINT _lastCursorPos;
     private bool _cursorHidden;
     private bool _video10Bit;      // HEVC Main10: almost always HDR10 / HLG / Dolby Vision
-    private string? _hdrSwitchedOn; // the display whose HDR setting DV Player turned on (and must turn off again)
     private bool _dialogOpen;
 
     // MKV files are remuxed to MP4 on the fly (see MkvToMp4Stream): Windows applies Dolby Vision only to MP4.
@@ -149,7 +148,6 @@ public sealed partial class MainWindow : Window
         if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
         _player.Pause();
         _player.Source = null;
-        RestoreHdr();
         Video.SetMediaPlayer(null);
         _player.Dispose();
         _remux?.Dispose();
@@ -1016,7 +1014,6 @@ public sealed partial class MainWindow : Window
             AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
             Grid.SetRowSpan(VideoArea, 2); // the bar floats over the picture
             FullscreenIcon.Symbol = Symbol.BackToWindow;
-            EnableHdrForVideo();
             _lastActivity = DateTime.UtcNow;
         }
         else
@@ -1024,30 +1021,11 @@ public sealed partial class MainWindow : Window
             AppWindow.SetPresenter(_windowedPresenter);
             Grid.SetRowSpan(VideoArea, 1);
             FullscreenIcon.Symbol = Symbol.FullScreen;
-            RestoreHdr();
             Bar.Visibility = Visibility.Visible;
             if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
         }
         AppLog.Write($"fullscreen={_fullscreen} size={AppWindow.Size.Width}x{AppWindow.Size.Height} dpi={NativeMethods.GetDpiForWindow(_hwnd)}");
         LayoutSubtitles();
-    }
-
-    /// <summary>
-    /// Like Media Player, show HDR video in fullscreen with the display in HDR mode: if Windows' "Use HDR" is off,
-    /// turn it on now and back off when fullscreen ends. If it is already on, leave it alone.
-    /// </summary>
-    private void EnableHdrForVideo()
-    {
-        if (_hdrSwitchedOn != null || !(_fileDv != null || _video10Bit)) return;
-        var device = HdrDisplay.DeviceNameForWindow(_hwnd);
-        if (device != null && HdrDisplay.TryEnable(device)) _hdrSwitchedOn = device;
-    }
-
-    private void RestoreHdr()
-    {
-        if (_hdrSwitchedOn == null) return;
-        HdrDisplay.Disable(_hdrSwitchedOn);
-        _hdrSwitchedOn = null;
     }
 
     // ------------------------------------------------------------------ control events
