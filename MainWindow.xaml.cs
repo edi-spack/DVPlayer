@@ -1,0 +1,994 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Globalization.NumberFormatting;
+using Windows.Graphics;
+using Windows.Graphics.Imaging;
+using Windows.Media.Core;
+using Windows.Media.Playback;
+using Windows.Storage;
+using Windows.Storage.Pickers;
+using Windows.System;
+using Windows.UI.Core;
+using WinRT.Interop;
+
+namespace DVPlayer;
+
+public sealed partial class MainWindow : Window
+{
+    private static readonly string[] SubtitleExtensions = { ".srt", ".vtt", ".ass", ".ssa" };
+    private static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts" };
+    private static readonly TimeSpan SkipStep = TimeSpan.FromSeconds(10);
+
+    private readonly MediaPlayer _player;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _timer;
+    private readonly IntPtr _hwnd;
+    private readonly OverlappedPresenter _windowedPresenter;
+
+    private MediaPlaybackItem? _item;
+    private string? _path;
+    private string _videoInfo = "";
+    private string _fileInfo = "";
+    private DolbyVisionProbe.Result? _fileDv;
+
+    private readonly CueStore _cues = new();
+    private readonly ConcurrentQueue<SubCue> _incomingCues = new();
+    private TimedMetadataTrack? _activeTrack;
+    private int _activeTrackCueCount;
+    private readonly ImageCueStore _images = new();
+    private readonly ConcurrentQueue<ImageSub> _incomingImages = new();
+    private readonly ConcurrentQueue<(TimeSpan Start, TimeSpan End)> _exitedImages = new();
+    private ImageSub? _shownImage;
+    private readonly List<(string Name, List<SubCue> Cues)> _externalSubs = new();
+
+    private bool _updatingUi;
+    private bool _settingSeek;
+    private bool _seekDragging;
+    private bool _windowActive = true;
+    private bool _fullscreen;
+    private DateTime _lastActivity = DateTime.UtcNow;
+    private NativeMethods.POINT _lastCursorPos;
+    private bool _cursorHidden;
+    private bool _video10Bit;      // HEVC Main10: almost always HDR10 / HLG / Dolby Vision
+    private string? _hdrSwitchedOn; // the display whose HDR setting DV Player turned on (and must turn off again)
+    private bool _dialogOpen;
+
+    private sealed record Choice(string Text, int Embedded = -1, int External = -1)
+    {
+        public override string ToString() => Text;
+    }
+
+    public MainWindow(string? initialFile)
+    {
+        InitializeComponent();
+        _hwnd = WindowNative.GetWindowHandle(this);
+
+        // ---- window ----
+        double scale = NativeMethods.GetDpiForWindow(_hwnd) / 96.0;
+        _windowedPresenter = OverlappedPresenter.Create();
+        _windowedPresenter.PreferredMinimumWidth = (int)(900 * scale);
+        _windowedPresenter.PreferredMinimumHeight = (int)(480 * scale);
+        AppWindow.SetPresenter(_windowedPresenter);
+        AppWindow.TitleBar.PreferredTheme = TitleBarTheme.Dark; // match the app's dark theme
+        var work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        int w = Math.Min((int)(1280 * scale), work.Width), h = Math.Min((int)(800 * scale), work.Height);
+        AppWindow.MoveAndResize(new RectInt32(work.X + (work.Width - w) / 2, work.Y + (work.Height - h) / 2, w, h));
+
+        // ---- player ----
+        _player = new MediaPlayer { AutoPlay = false, RealTimePlayback = false, Volume = 1.0 };
+        try { _player.CommandManager.IsEnabled = false; } catch { }
+        _player.MediaOpened += (_, _) => Ui(OnMediaOpened);
+        _player.MediaEnded += (_, _) => Ui(UpdatePlayButton);
+        _player.MediaFailed += (_, e) => Ui(() => ShowMediaError(e));
+        _player.PlaybackSession.PlaybackStateChanged += (s, _) =>
+        {
+            AppLog.Write($"state {s.PlaybackState} pos {s.Position}");
+            Ui(UpdatePlayButton);
+        };
+        _player.PlaybackSession.NaturalVideoSizeChanged += (_, _) => Ui(LayoutSubtitles);
+        Video.SetMediaPlayer(_player);
+
+        // ---- controls ----
+        OffsetBox.NumberFormatter = new DecimalFormatter
+        {
+            IntegerDigits = 1,
+            FractionDigits = 1,
+            NumberRounder = new IncrementNumberRounder { Increment = 0.1, RoundingAlgorithm = RoundingAlgorithm.RoundHalfAwayFromZero },
+        };
+        SeekSlider.ThumbToolTipValueConverter = new TimeConverter();
+        SeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => _seekDragging = true), true);
+        SeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => _seekDragging = false), true);
+        SeekSlider.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) => _seekDragging = false), true);
+        UpdateStatusToolTip();
+
+        _timer = DispatcherQueue.CreateTimer();
+        _timer.Interval = TimeSpan.FromMilliseconds(40);
+        _timer.Tick += (_, _) => OnTick();
+
+        Activated += (_, e) => _windowActive = e.WindowActivationState != WindowActivationState.Deactivated;
+        Closed += OnClosed;
+        Root.Loaded += (_, _) =>
+        {
+            ResetTrackLists();
+            _timer.Start();
+            Video.Focus(FocusState.Programmatic);
+            if (!string.IsNullOrEmpty(initialFile)) OpenMedia(initialFile);
+        };
+    }
+
+    private void OnClosed(object sender, WindowEventArgs args)
+    {
+        _timer.Stop();
+        if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
+        _player.Pause();
+        _player.Source = null;
+        RestoreHdr();
+        Video.SetMediaPlayer(null);
+        _player.Dispose();
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private void Ui(Action a) => DispatcherQueue.TryEnqueue(() => a());
+
+    private async Task ShowMessageAsync(string title, string message)
+    {
+        if (_dialogOpen || Root.XamlRoot == null) return;
+        _dialogOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                Title = title,
+                Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true },
+                CloseButtonText = "OK",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Root.XamlRoot,
+            };
+            await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"dialog failed: {ex.Message}");
+        }
+        finally
+        {
+            _dialogOpen = false;
+        }
+    }
+
+    private async Task<string?> PickFileAsync(IEnumerable<string> extensions)
+    {
+        var picker = new FileOpenPicker { ViewMode = PickerViewMode.List, SuggestedStartLocation = PickerLocationId.VideosLibrary };
+        foreach (var ext in extensions) picker.FileTypeFilter.Add(ext);
+        InitializeWithWindow.Initialize(picker, _hwnd);
+        var file = await picker.PickSingleFileAsync();
+        return file?.Path;
+    }
+
+    /// <summary>Gives the keyboard back to the video after a button click, so shortcuts keep working.</summary>
+    private void FocusVideo() => Video.Focus(FocusState.Programmatic);
+
+    // ------------------------------------------------------------------ opening media
+
+    private async void BrowseForMedia()
+    {
+        try
+        {
+            var path = await PickFileAsync(VideoExtensions);
+            if (path != null) OpenMedia(path);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"picker failed: {ex.Message}");
+        }
+    }
+
+    private async void OpenMedia(string path)
+    {
+        try
+        {
+            _player.Pause();
+            _player.Source = null;
+            _item = null;
+            path = Path.GetFullPath(path); // StorageFile rejects forward slashes
+            _path = path;
+            _externalSubs.Clear();
+            ClearActiveSubtitles();
+            _videoInfo = "";
+            _fileInfo = "";
+            _fileDv = null;
+            _video10Bit = false;
+            OffsetBox.Value = 0;
+            ResetTrackLists();
+
+            var file = await StorageFile.GetFileFromPathAsync(path);
+            if (_path != path) return; // another file was opened meanwhile
+            var source = MediaSource.CreateFromStorageFile(file);
+            var item = new MediaPlaybackItem(source);
+            item.AudioTracksChanged += (_, _) => Ui(RefreshAudioTracks);
+            item.TimedMetadataTracksChanged += (_, _) => Ui(RefreshSubtitleTracks);
+            item.VideoTracksChanged += (_, _) => Ui(RefreshVideoInfo);
+            _item = item;
+
+            FindSidecarSubtitles(path);
+            Title = $"{Path.GetFileName(path)} — DV Player";
+            StatusText.Text = "Opening…";
+            EmptyHint.Visibility = Visibility.Collapsed;
+            SeekSlider.IsEnabled = true;
+
+            // Probe the file for a Dolby Vision configuration record in the background.
+            _ = Task.Run(() => DolbyVisionProbe.Probe(path)).ContinueWith(t => Ui(() =>
+            {
+                if (_path != path) return;
+                _fileDv = t.IsCompletedSuccessfully ? t.Result : null;
+                _fileInfo = _fileDv?.Describe() ?? "no Dolby Vision metadata";
+                UpdateStatus();
+            }));
+
+            _player.Source = item;
+            _player.Play();
+            UpdatePlayButton();
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("Could not open the file", ex.Message);
+        }
+    }
+
+    private void FindSidecarSubtitles(string mediaPath)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(mediaPath)!;
+            string stem = Path.GetFileNameWithoutExtension(mediaPath);
+            foreach (var f in Directory.EnumerateFiles(dir, stem + "*"))
+            {
+                if (SubtitleExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                    AddExternalSubtitle(f, select: false);
+            }
+        }
+        catch { /* folder not readable: ignore */ }
+    }
+
+    private void OnMediaOpened()
+    {
+        RefreshAudioTracks();
+        RefreshSubtitleTracks();
+        RefreshVideoInfo();
+        LayoutSubtitles();
+        UpdatePlayButton();
+    }
+
+    private void ShowMediaError(MediaPlayerFailedEventArgs e)
+    {
+        string hr = $"0x{e.ExtendedErrorCode?.HResult:X8}";
+        AppLog.Write($"MediaFailed {e.Error} {hr} {e.ErrorMessage}");
+        string hint = e.Error == MediaPlayerError.SourceNotSupported || e.Error == MediaPlayerError.DecodingError
+            ? "\n\nMake sure \"HEVC Video Extensions\" and \"Dolby Vision Extensions\" are installed from the Microsoft Store."
+            : "";
+        StatusText.Text = "Playback failed";
+        _ = ShowMessageAsync("Playback failed", $"{e.Error}\n{e.ErrorMessage}\nCode: {hr}{hint}");
+    }
+
+    // ------------------------------------------------------------------ video info
+
+    private void RefreshVideoInfo()
+    {
+        if (_item == null || _item.VideoTracks.Count == 0) return;
+        var track = _item.VideoTracks[0];
+        string info;
+        try
+        {
+            var props = track.GetEncodingProperties();
+            string fourcc = SubtypeName(props.Subtype);
+            bool dv = fourcc.ToUpperInvariant() is "DVHE" or "DVH1" or "DVAV" or "DVA1" or "DAV1";
+            info = $"{(dv ? "Dolby Vision" : fourcc)} {props.Width}×{props.Height}";
+            var status = track.SupportInfo.DecoderStatus;
+            _video10Bit = fourcc == "HEVC" && props.ProfileId == 2;
+            AppLog.Write($"video subtype={props.Subtype} ({fourcc}) {props.Width}x{props.Height} profile={props.ProfileId} decoder={status} " +
+                $"natural={_player.PlaybackSession.NaturalVideoWidth}x{_player.PlaybackSession.NaturalVideoHeight}");
+            foreach (var kv in props.Properties) AppLog.Write($"  video attr {kv.Key} = {FormatValue(kv.Value)}");
+            if (status != MediaDecoderStatus.FullySupported)
+                info += $", decoder: {status}";
+        }
+        catch
+        {
+            info = "video";
+        }
+        _videoInfo = info;
+        UpdateStatus();
+    }
+
+    private void UpdateStatus()
+    {
+        var parts = new List<string>();
+        if (_fileInfo.Length > 0) parts.Add("File: " + _fileInfo);
+        if (_videoInfo.Length > 0) parts.Add("Windows: " + DescribeWindowsVideo());
+        StatusText.Text = parts.Count > 0 ? string.Join("   ·   ", parts) : "Opening…";
+    }
+
+    private void UpdateStatusToolTip() =>
+        ToolTipService.SetToolTip(StatusText,
+            "File: what the file itself declares (read by DV Player).\n" +
+            "Windows: what Windows' media pipeline is doing with the video stream.\n" +
+            "Windows applies Dolby Vision (via its Dolby Vision plugin) only to MP4 files; DV in MKV plays as its base layer, " +
+            "exactly as in Media Player / Movies & TV. Remux the file to MP4 to get Dolby Vision.");
+
+    /// <summary>
+    /// Windows' playback API does not say whether Dolby Vision is applied, so this combines the facts available:
+    /// the container (Windows applies DV only to MP4), the file's DV record, and whether Windows loaded its
+    /// Dolby Vision plugin into this process (it does so when it opens a DV MP4).
+    /// </summary>
+    private string DescribeWindowsVideo()
+    {
+        if (_fileDv == null) return _videoInfo;
+        string ext = Path.GetExtension(_path ?? "").ToLowerInvariant();
+        bool mp4 = ext is ".mp4" or ".m4v" or ".mov";
+        if (!mp4)
+            return $"{_videoInfo}, {_fileDv.BaseLayer} (no Dolby Vision: Windows applies it only to MP4)";
+        return DolbyVisionPluginLoaded()
+            ? $"Dolby Vision active · {_videoInfo}"
+            : $"{_videoInfo}, {_fileDv.BaseLayer} (Dolby Vision plugin not loaded: install Dolby Vision Extensions)";
+    }
+
+    private static bool DolbyVisionPluginLoaded()
+    {
+        try
+        {
+            foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
+                if (m.ModuleName.Contains("DolbyVision", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        catch { }
+        return false;
+    }
+
+    private static string SafeStatus(Func<MediaDecoderStatus> f)
+    {
+        try { return f().ToString(); } catch (Exception ex) { return ex.GetType().Name; }
+    }
+
+    private static string FormatValue(object? v) => v switch
+    {
+        null => "null",
+        byte[] b => Convert.ToHexString(b.Take(64).ToArray()),
+        Array a => string.Join(",", a.Cast<object>()),
+        _ => v.ToString() ?? "",
+    };
+
+    private static readonly Dictionary<Guid, string> KnownSubtypes = new()
+    {
+        [new Guid("A2E58EB7-0FA9-48BB-A40C-FA0E156D0645")] = "DTS-HD",
+        [new Guid("00002001-0000-0010-8000-00AA00389B71")] = "DTS",
+    };
+
+    private static bool IsDts(string codec) => codec.StartsWith("DTS", StringComparison.Ordinal);
+
+    /// <summary>Turns "{64766865-0000-0010-8000-00AA00389B71}" style subtypes into their FourCC.</summary>
+    private static string SubtypeName(string subtype)
+    {
+        if (Guid.TryParse(subtype, out var g))
+        {
+            if (KnownSubtypes.TryGetValue(g, out var known)) return known;
+            var bytes = g.ToByteArray();
+            if (bytes.Skip(4).SequenceEqual(new byte[] { 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 }))
+            {
+                var chars = bytes.Take(4).Select(b => b is >= 32 and < 127 ? (char)b : '?').ToArray();
+                return new string(chars);
+            }
+        }
+        return subtype;
+    }
+
+    // ------------------------------------------------------------------ audio tracks
+
+    private void ResetTrackLists()
+    {
+        _updatingUi = true;
+        AudioBox.Items.Clear();
+        AudioBox.Items.Add(new Choice("(none)"));
+        AudioBox.SelectedIndex = 0;
+        SubsBox.Items.Clear();
+        SubsBox.Items.Add(new Choice("Off"));
+        SubsBox.SelectedIndex = 0;
+        _updatingUi = false;
+    }
+
+    private void RefreshAudioTracks()
+    {
+        if (_item == null) return;
+        _updatingUi = true;
+        AudioBox.Items.Clear();
+        for (int i = 0; i < _item.AudioTracks.Count; i++)
+        {
+            var t = _item.AudioTracks[i];
+            string codec = "";
+            try { codec = SubtypeName(t.GetEncodingProperties().Subtype); } catch { }
+            string name = Describe(i, t.Label, t.Language, t.Name, codec);
+            try
+            {
+                if (t.SupportInfo.DecoderStatus is MediaDecoderStatus.UnsupportedSubtype or MediaDecoderStatus.UnsupportedEncoderProperties)
+                    name += " (unsupported)";
+                else if (IsDts(codec))
+                    name += " (no sound: Windows can't decode DTS)"; // reported as supported, but plays silent
+            }
+            catch { }
+            AudioBox.Items.Add(new Choice(name, Embedded: i));
+            AppLog.Write($"audio {name} decoder={SafeStatus(() => t.SupportInfo.DecoderStatus)}");
+        }
+        if (AudioBox.Items.Count == 0) AudioBox.Items.Add(new Choice("(none)"));
+        int sel = _item.AudioTracks.SelectedIndex;
+        AudioBox.SelectedIndex = sel >= 0 && sel < AudioBox.Items.Count ? sel : 0;
+        _updatingUi = false;
+    }
+
+    private void OnAudioSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingUi || _item == null) return;
+        if (AudioBox.SelectedItem is Choice { Embedded: >= 0 } c)
+            _item.AudioTracks.SelectedIndex = c.Embedded;
+        if (!AudioBox.IsDropDownOpen) FocusVideo();
+    }
+
+    private static string Describe(int index, string? label, string? lang, string? name, string codec)
+    {
+        var bits = new List<string> { $"#{index + 1}" };
+        if (!string.IsNullOrWhiteSpace(name)) bits.Add(name!);
+        else if (!string.IsNullOrWhiteSpace(label)) bits.Add(label!);
+        if (!string.IsNullOrWhiteSpace(lang)) bits.Add($"[{lang}]");
+        if (!string.IsNullOrWhiteSpace(codec) && codec.Length <= 12) bits.Add(codec);
+        return string.Join(" ", bits);
+    }
+
+    // ------------------------------------------------------------------ subtitle tracks
+
+    private void RefreshSubtitleTracks()
+    {
+        var current = SubsBox.SelectedItem as Choice;
+        _updatingUi = true;
+        SubsBox.Items.Clear();
+        SubsBox.Items.Add(new Choice("Off"));
+        if (_item != null)
+        {
+            for (int i = 0; i < _item.TimedMetadataTracks.Count; i++)
+            {
+                var t = _item.TimedMetadataTracks[i];
+                AppLog.Write($"timed track #{i} kind={t.TimedMetadataKind} lang={t.Language} label={t.Label} name={t.Name}");
+                if (t.TimedMetadataKind is not (TimedMetadataKind.Subtitle or TimedMetadataKind.Caption or TimedMetadataKind.ImageSubtitle))
+                    continue;
+                string name = Describe(i, t.Label, t.Language, t.Name, "");
+                if (t.TimedMetadataKind == TimedMetadataKind.ImageSubtitle) name += " (image)";
+                SubsBox.Items.Add(new Choice(name, Embedded: i));
+            }
+        }
+        for (int i = 0; i < _externalSubs.Count; i++)
+            SubsBox.Items.Add(new Choice($"File: {_externalSubs[i].Name}", External: i));
+
+        int restore = 0;
+        if (current != null)
+            for (int i = 0; i < SubsBox.Items.Count; i++)
+                if (SubsBox.Items[i] is Choice c && c.Embedded == current.Embedded && c.External == current.External) restore = i;
+        SubsBox.SelectedIndex = restore;
+        _updatingUi = false;
+    }
+
+    private void OnSubtitleSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingUi) return;
+        ApplySubtitleChoice(SubsBox.SelectedItem as Choice);
+        if (!SubsBox.IsDropDownOpen) FocusVideo();
+    }
+
+    private void ClearActiveSubtitles()
+    {
+        if (_activeTrack != null)
+        {
+            _activeTrack.CueEntered -= OnCueEntered;
+            _activeTrack.CueExited -= OnCueExited;
+            _activeTrack = null;
+        }
+        _activeTrackCueCount = 0;
+        ShowImageSubtitle(null);
+        _cues.Clear();
+        _images.Clear();
+        while (_incomingCues.TryDequeue(out _)) { }
+        while (_incomingImages.TryDequeue(out var img)) img.Image?.Dispose();
+        while (_exitedImages.TryDequeue(out _)) { }
+        TextSubtitle.Text = "";
+        TextSubtitleBox.Visibility = Visibility.Collapsed;
+    }
+
+    private void ApplySubtitleChoice(Choice? choice)
+    {
+        ClearActiveSubtitles();
+        if (_item != null)
+        {
+            for (int i = 0; i < _item.TimedMetadataTracks.Count; i++)
+            {
+                try { _item.TimedMetadataTracks.SetPresentationMode((uint)i, TimedMetadataTrackPresentationMode.Disabled); } catch { }
+            }
+        }
+        if (choice == null) return;
+
+        if (choice.Embedded >= 0 && _item != null && choice.Embedded < _item.TimedMetadataTracks.Count)
+        {
+            var track = _item.TimedMetadataTracks[choice.Embedded];
+            // ApplicationPresented: Windows parses the cues, this app draws them (so the offset can be applied).
+            _item.TimedMetadataTracks.SetPresentationMode((uint)choice.Embedded, TimedMetadataTrackPresentationMode.ApplicationPresented);
+            track.CueEntered += OnCueEntered;
+            track.CueExited += OnCueExited;
+            _activeTrack = track;
+            HarvestTrackCues();
+        }
+        else if (choice.External >= 0 && choice.External < _externalSubs.Count)
+        {
+            foreach (var c in _externalSubs[choice.External].Cues) _cues.Add(c);
+        }
+        RenderSubtitles();
+    }
+
+    // These run on a media thread: copy what is needed and hand it to the UI thread through queues.
+    private void OnCueEntered(TimedMetadataTrack sender, MediaCueEventArgs args)
+    {
+        if (args.Cue is ImageCue image)
+        {
+            var sub = ToImageSub(image);
+            if (sub != null) _incomingImages.Enqueue(sub);
+            return;
+        }
+        var cue = ToSubCue(args.Cue);
+        if (cue != null) _incomingCues.Enqueue(cue);
+    }
+
+    private void OnCueExited(TimedMetadataTrack sender, MediaCueEventArgs args)
+    {
+        if (args.Cue is ImageCue)
+            _exitedImages.Enqueue((args.Cue.StartTime, _player.PlaybackSession.Position));
+    }
+
+    /// <summary>Copies the visible part of a decoded PGS/VobSub bitmap into a small bitmap of its own.</summary>
+    private static ImageSub? ToImageSub(ImageCue cue)
+    {
+        try
+        {
+            var src = cue.SoftwareBitmap;
+            if (src == null) return null;
+            if (src.BitmapPixelFormat != BitmapPixelFormat.Bgra8 || src.BitmapAlphaMode != BitmapAlphaMode.Premultiplied)
+                src = SoftwareBitmap.Convert(src, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+            int w = src.PixelWidth, h = src.PixelHeight;
+            var px = new byte[w * h * 4];
+            src.CopyToBuffer(px.AsBuffer());
+
+            int minX = w, minY = h, maxX = -1, maxY = -1;
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * w * 4;
+                for (int x = 0; x < w; x++)
+                {
+                    if (px[row + x * 4 + 3] == 0) continue;
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    maxY = y;
+                }
+            }
+            var canvas = new SizeInt32(w, h);
+            if (maxX < 0) return new ImageSub { Start = cue.StartTime, Canvas = canvas }; // "clear screen"
+
+            var rect = new RectInt32(minX, minY, maxX + 1 - minX, maxY + 1 - minY);
+            var crop = new byte[rect.Width * rect.Height * 4];
+            for (int y = 0; y < rect.Height; y++)
+                Buffer.BlockCopy(px, ((rect.Y + y) * w + rect.X) * 4, crop, y * rect.Width * 4, rect.Width * 4);
+            var bmp = SoftwareBitmap.CreateCopyFromBuffer(crop.AsBuffer(), BitmapPixelFormat.Bgra8, rect.Width, rect.Height, BitmapAlphaMode.Premultiplied);
+            TimeSpan? end = cue.Duration > TimeSpan.Zero && cue.Duration < TimeSpan.FromHours(1) ? cue.StartTime + cue.Duration : null;
+            return new ImageSub { Start = cue.StartTime, End = end, Image = bmp, Source = rect, Canvas = canvas };
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"image cue failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static SubCue? ToSubCue(IMediaCue cue)
+    {
+        if (cue is not TimedTextCue text) return null;
+        var raw = string.Join("\n", text.Lines.Select(l => l.Text));
+        var clean = SubtitleParser.CleanTags(raw);
+        return clean.Length == 0 ? null : new SubCue(text.StartTime, text.StartTime + text.Duration, clean);
+    }
+
+    /// <summary>Pulls cues Windows has already read ahead, so negative offsets work as far as the read-ahead allows.</summary>
+    private void HarvestTrackCues()
+    {
+        if (_activeTrack == null) return;
+        try
+        {
+            var cues = _activeTrack.Cues;
+            int count = cues.Count;
+            if (count == _activeTrackCueCount) return;
+            int start = count > _activeTrackCueCount ? _activeTrackCueCount : 0;
+            for (int i = start; i < count; i++)
+            {
+                var c = ToSubCue(cues[i]);
+                if (c != null) _cues.Add(c);
+            }
+            _activeTrackCueCount = count;
+        }
+        catch { }
+    }
+
+    private async void BrowseForSubtitles()
+    {
+        try
+        {
+            var path = await PickFileAsync(SubtitleExtensions);
+            if (path != null) AddExternalSubtitle(path, select: true);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"picker failed: {ex.Message}");
+        }
+    }
+
+    private void AddExternalSubtitle(string path, bool select)
+    {
+        List<SubCue> cues;
+        try
+        {
+            cues = SubtitleParser.Load(path);
+        }
+        catch (Exception ex)
+        {
+            if (select) _ = ShowMessageAsync("Could not read subtitles", ex.Message);
+            return;
+        }
+        if (cues.Count == 0)
+        {
+            if (select) _ = ShowMessageAsync("No subtitles found", "No subtitle lines were found in that file.");
+            return;
+        }
+        string name = Path.GetFileName(path);
+        int index = _externalSubs.FindIndex(s => s.Name == name);
+        if (index >= 0) _externalSubs[index] = (name, cues);
+        else { _externalSubs.Add((name, cues)); index = _externalSubs.Count - 1; }
+
+        RefreshSubtitleTracks();
+        if (select)
+        {
+            _updatingUi = true;
+            for (int i = 0; i < SubsBox.Items.Count; i++)
+                if (SubsBox.Items[i] is Choice c && c.External == index) { SubsBox.SelectedIndex = i; break; }
+            _updatingUi = false;
+            ApplySubtitleChoice(SubsBox.SelectedItem as Choice);
+        }
+    }
+
+    private double Offset => double.IsNaN(OffsetBox.Value) ? 0 : OffsetBox.Value;
+
+    private void NudgeOffset(double delta) =>
+        OffsetBox.Value = Math.Round(Math.Clamp(Offset + delta, OffsetBox.Minimum, OffsetBox.Maximum), 1);
+
+    private void RenderSubtitles()
+    {
+        var t = _player.PlaybackSession.Position - TimeSpan.FromSeconds(Offset);
+
+        string text = _cues.TextAt(t);
+        if (TextSubtitle.Text != text) TextSubtitle.Text = text;
+        TextSubtitleBox.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var image = _images.At(t);
+        ShowImageSubtitle(image?.Image != null ? image : null);
+    }
+
+    private void ShowImageSubtitle(ImageSub? sub)
+    {
+        if (sub != _shownImage)
+        {
+            _shownImage = sub;
+            if (sub?.Image == null)
+            {
+                ImageSubtitle.Source = null;
+                ImageSubtitle.Visibility = Visibility.Collapsed;
+                return;
+            }
+            var source = new SoftwareBitmapSource();
+            _ = source.SetBitmapAsync(sub.Image);
+            ImageSubtitle.Source = source;
+            ImageSubtitle.Visibility = Visibility.Visible;
+        }
+        if (sub != null) PlaceImage(sub);
+    }
+
+    /// <summary>Height of the control bar where it floats over the video (fullscreen), in DIPs.</summary>
+    private double BarOverlap => _fullscreen && Bar.Visibility == Visibility.Visible ? Bar.ActualHeight : 0;
+
+    /// <summary>
+    /// Maps an image subtitle from its canvas (e.g. 1920×1080) onto the video as shown on screen.
+    /// The canvas is scaled to the video's width and centred on it, so it also fits encodes whose black bars
+    /// were cropped; the result is then kept inside the visible video area.
+    /// </summary>
+    private void PlaceImage(ImageSub sub)
+    {
+        double aw = VideoArea.ActualWidth, ah = VideoArea.ActualHeight;
+        if (aw <= 0 || ah <= 0) return;
+        var s = _player.PlaybackSession;
+        double vw = s.NaturalVideoWidth, vh = s.NaturalVideoHeight;
+        if (vw <= 0 || vh <= 0) { vw = sub.Canvas.Width; vh = sub.Canvas.Height; }
+        double fit = Math.Min(aw / vw, ah / vh);
+        double shownW = vw * fit;
+        double left = (aw - shownW) / 2, centreY = ah / 2;
+
+        double scale = shownW / sub.Canvas.Width;
+        double canvasTop = centreY - sub.Canvas.Height * scale / 2;
+        double x = left + sub.Source.X * scale, y = canvasTop + sub.Source.Y * scale;
+        double w = sub.Source.Width * scale, h = sub.Source.Height * scale;
+        double bottom = ah - BarOverlap, margin = ah * 0.02;
+        if (y + h > bottom - margin) y = bottom - margin - h;
+        if (y < 0) y = 0;
+
+        Canvas.SetLeft(ImageSubtitle, x);
+        Canvas.SetTop(ImageSubtitle, y);
+        ImageSubtitle.Width = w;
+        ImageSubtitle.Height = h;
+    }
+
+    /// <summary>Sizes the text subtitles to the video and keeps them clear of a floating control bar.</summary>
+    private void LayoutSubtitles()
+    {
+        double aw = VideoArea.ActualWidth, ah = VideoArea.ActualHeight;
+        if (aw <= 0 || ah <= 0) return;
+        TextSubtitle.FontSize = Math.Clamp(ah * 0.042, 16, 72);
+        TextSubtitleBox.MaxWidth = aw * 0.9;
+        TextSubtitleBox.Margin = new Thickness(0, 0, 0, BarOverlap + ah * 0.04);
+        RenderSubtitles();
+    }
+
+    private void OnVideoAreaSizeChanged(object sender, SizeChangedEventArgs e) => LayoutSubtitles();
+
+    // ------------------------------------------------------------------ transport
+
+    private void TogglePlay()
+    {
+        if (_item == null) { BrowseForMedia(); return; }
+        if (_player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing) _player.Pause();
+        else _player.Play();
+        UpdatePlayButton();
+    }
+
+    private void Skip(TimeSpan delta)
+    {
+        if (_item == null) return;
+        var s = _player.PlaybackSession;
+        var target = s.Position + delta;
+        if (target < TimeSpan.Zero) target = TimeSpan.Zero;
+        if (s.NaturalDuration > TimeSpan.Zero && target > s.NaturalDuration) target = s.NaturalDuration - TimeSpan.FromSeconds(1);
+        s.Position = target;
+        OnUserActivity();
+    }
+
+    private void UpdatePlayButton()
+    {
+        bool playing = _player.PlaybackSession.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Opening or MediaPlaybackState.Buffering;
+        var symbol = playing ? Symbol.Pause : Symbol.Play;
+        if (PlayIcon.Symbol != symbol) PlayIcon.Symbol = symbol;
+    }
+
+    private void OnTick()
+    {
+        var s = _player.PlaybackSession;
+        var pos = s.Position;
+        var dur = s.NaturalDuration;
+        if (!_seekDragging && dur > TimeSpan.Zero)
+        {
+            _settingSeek = true;
+            if (SeekSlider.Maximum != dur.TotalSeconds) SeekSlider.Maximum = dur.TotalSeconds;
+            SeekSlider.Value = Math.Min(pos.TotalSeconds, dur.TotalSeconds);
+            _settingSeek = false;
+        }
+        TimeText.Text = $"{Fmt(pos)} / {Fmt(dur)}";
+
+        while (_incomingCues.TryDequeue(out var cue)) _cues.Add(cue);
+        while (_incomingImages.TryDequeue(out var img)) _images.Add(img);
+        while (_exitedImages.TryDequeue(out var ex)) _images.SetEnd(ex.Start, ex.End);
+        HarvestTrackCues();
+        RenderSubtitles();
+
+        // Poll the real cursor position: pointer-move events also arrive when nothing moved (hiding the cursor or
+        // the bar makes Windows send one), which would bring the bar straight back.
+        if (NativeMethods.GetCursorPos(out var cursor) && (cursor.X != _lastCursorPos.X || cursor.Y != _lastCursorPos.Y))
+        {
+            _lastCursorPos = cursor;
+            if (_windowActive) OnUserActivity();
+        }
+
+        if (_fullscreen && Bar.Visibility == Visibility.Visible && (DateTime.UtcNow - _lastActivity).TotalSeconds > 3
+            && !_seekDragging && !AudioBox.IsDropDownOpen && !SubsBox.IsDropDownOpen && !_dialogOpen
+            && s.PlaybackState == MediaPlaybackState.Playing)
+        {
+            Bar.Visibility = Visibility.Collapsed;
+            FocusVideo();
+            if (!_cursorHidden) { NativeMethods.ShowCursor(false); _cursorHidden = true; }
+            LayoutSubtitles();
+        }
+    }
+
+    private static string Fmt(TimeSpan t) => $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}";
+
+    private void OnUserActivity()
+    {
+        _lastActivity = DateTime.UtcNow;
+        if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
+        if (_fullscreen && Bar.Visibility != Visibility.Visible)
+        {
+            Bar.Visibility = Visibility.Visible;
+            LayoutSubtitles();
+        }
+    }
+
+    private void ToggleFullscreen()
+    {
+        _fullscreen = !_fullscreen;
+        if (_fullscreen)
+        {
+            AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+            Grid.SetRowSpan(VideoArea, 2); // the bar floats over the picture
+            FullscreenIcon.Symbol = Symbol.BackToWindow;
+            EnableHdrForVideo();
+            _lastActivity = DateTime.UtcNow;
+        }
+        else
+        {
+            AppWindow.SetPresenter(_windowedPresenter);
+            Grid.SetRowSpan(VideoArea, 1);
+            FullscreenIcon.Symbol = Symbol.FullScreen;
+            RestoreHdr();
+            Bar.Visibility = Visibility.Visible;
+            if (_cursorHidden) { NativeMethods.ShowCursor(true); _cursorHidden = false; }
+        }
+        AppLog.Write($"fullscreen={_fullscreen} size={AppWindow.Size.Width}x{AppWindow.Size.Height} dpi={NativeMethods.GetDpiForWindow(_hwnd)}");
+        LayoutSubtitles();
+    }
+
+    /// <summary>
+    /// Like Media Player, show HDR video in fullscreen with the display in HDR mode: if Windows' "Use HDR" is off,
+    /// turn it on now and back off when fullscreen ends. If it is already on, leave it alone.
+    /// </summary>
+    private void EnableHdrForVideo()
+    {
+        if (_hdrSwitchedOn != null || !(_fileDv != null || _video10Bit)) return;
+        var device = HdrDisplay.DeviceNameForWindow(_hwnd);
+        if (device != null && HdrDisplay.TryEnable(device)) _hdrSwitchedOn = device;
+    }
+
+    private void RestoreHdr()
+    {
+        if (_hdrSwitchedOn == null) return;
+        HdrDisplay.Disable(_hdrSwitchedOn);
+        _hdrSwitchedOn = null;
+    }
+
+    // ------------------------------------------------------------------ control events
+
+    private void OnOpenClick(object sender, RoutedEventArgs e) => BrowseForMedia();
+    private void OnBackClick(object sender, RoutedEventArgs e) { Skip(-SkipStep); FocusVideo(); }
+    private void OnForwardClick(object sender, RoutedEventArgs e) { Skip(SkipStep); FocusVideo(); }
+    private void OnPlayClick(object sender, RoutedEventArgs e) { TogglePlay(); FocusVideo(); }
+    private void OnFullscreenClick(object sender, RoutedEventArgs e) { ToggleFullscreen(); FocusVideo(); }
+    private void OnLoadSubsClick(object sender, RoutedEventArgs e) => BrowseForSubtitles();
+    private void OnVideoDoubleTapped(object sender, DoubleTappedRoutedEventArgs e) => ToggleFullscreen();
+    private void OnOffsetChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_player != null) RenderSubtitles(); // also fires during InitializeComponent
+    }
+
+    private void OnVolumeChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_player != null) _player.Volume = e.NewValue / 100.0;
+    }
+
+    private void OnSeekValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_settingSeek || _item == null) return;
+        _player.PlaybackSession.Position = TimeSpan.FromSeconds(e.NewValue);
+        RenderSubtitles();
+    }
+
+    // ------------------------------------------------------------------ keyboard
+
+    private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        OnUserActivity();
+        var focused = FocusManager.GetFocusedElement(Root.XamlRoot);
+        // Typing in the offset box, or a dropdown open: leave keys alone. A focused, closed ComboBox keeps only
+        // its navigation keys (Space / arrows); the other shortcuts still work.
+        bool typing = focused is TextBox || AudioBox.IsDropDownOpen || SubsBox.IsDropDownOpen;
+        bool comboFocused = focused is ComboBox or ComboBoxItem;
+        bool navKey = e.Key is VirtualKey.Space or VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down;
+        bool editing = typing || (comboFocused && navKey);
+        bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
+
+        bool handled = true;
+        switch (e.Key)
+        {
+            case VirtualKey.Space when !editing: TogglePlay(); break;
+            case VirtualKey.Left when !editing: Skip(-SkipStep); break;
+            case VirtualKey.Right when !editing: Skip(SkipStep); break;
+            case VirtualKey.Up when !editing: VolumeSlider.Value = Math.Min(100, VolumeSlider.Value + 5); break;
+            case VirtualKey.Down when !editing: VolumeSlider.Value = Math.Max(0, VolumeSlider.Value - 5); break;
+            case VirtualKey.F when !editing && !ctrl:
+            case VirtualKey.F11: ToggleFullscreen(); break;
+            case VirtualKey.Escape when _fullscreen: ToggleFullscreen(); break;
+            case VirtualKey.O when ctrl: BrowseForMedia(); break;
+            case (VirtualKey)219 when !editing: NudgeOffset(-0.1); break; // [
+            case (VirtualKey)221 when !editing: NudgeOffset(0.1); break;  // ]
+            default: handled = false; break;
+        }
+        e.Handled = handled;
+    }
+
+    // ------------------------------------------------------------------ drag and drop
+
+    private void OnDragOver(object sender, DragEventArgs e)
+    {
+        if (e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            e.DragUIOverride.Caption = "Open";
+        }
+    }
+
+    private async void OnDrop(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        var deferral = e.GetDeferral();
+        try
+        {
+            var files = (await e.DataView.GetStorageItemsAsync()).OfType<StorageFile>().Select(f => f.Path).ToList();
+            bool IsSub(string f) => SubtitleExtensions.Contains(Path.GetExtension(f).ToLowerInvariant());
+            var media = files.FirstOrDefault(f => !IsSub(f));
+            if (media != null) OpenMedia(media);
+            foreach (var sub in files.Where(IsSub)) AddExternalSubtitle(sub, select: true);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"drop failed: {ex.Message}");
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+}
+
+/// <summary>Shows the seek slider's thumb tooltip as a time.</summary>
+internal sealed partial class TimeConverter : Microsoft.UI.Xaml.Data.IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, string language)
+    {
+        var t = TimeSpan.FromSeconds(value is double d ? d : 0);
+        return $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}";
+    }
+
+    public object ConvertBack(object value, Type targetType, object parameter, string language) => throw new NotSupportedException();
+}
+
+internal static partial class NativeMethods
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X, Y; }
+
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern int ShowCursor(bool show);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+}
