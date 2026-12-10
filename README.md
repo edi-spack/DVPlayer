@@ -34,6 +34,7 @@ FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi
 | Volume | slider | Up / Down |
 | Fullscreen | fullscreen button or double-click video | F / F11, Esc to leave |
 | Open file | "Open…", drag & drop | Ctrl+O |
+| File, transformation and playback details | ⓘ button | I |
 
 Subtitle files next to the video whose names start with the video's name are listed automatically.
 Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
@@ -124,6 +125,22 @@ into PCM, and logs the answer. In a remuxed MKV such tracks are converted with F
   DTS-HD MA could not be tested (no encoder is freely available).
 - `DVPLAYER_CONVERT=flac|aac|ac3` sets the format for `--remux`; `DVPLAYER_TRACE_READS=1` logs which tracks Windows
   reads.
+
+## Info dialog
+The ⓘ button (or I) opens three columns:
+- **File Details:** the container (size, duration, overall bitrate, title, writing application; MP4 brands, where
+  the index sits and whether the file is fragmented) and every stream: video codec, profile and level, resolution,
+  frame rate, bit depth, bitrate, colour description, mastering display, MaxCLL / MaxFALL, HDR format (Dolby Vision,
+  HDR10, HDR10+, HLG) and the Dolby Vision record (profile, level, layers, base layer compatibility); audio format,
+  channels, sample rate, bit depth, bitrate, title and language; subtitle format, title and language; track flags.
+  DV Player reads MKV and MP4 files itself; for other containers it lists what Windows reports.
+- **Transformations:** everything DV Player changes: the MKV / MP4 → fragmented MP4 remux and why, the Dolby Vision
+  profile 7 → 8.1 conversion, audio conversions (from, to, why), how subtitles are read and drawn, tracks left out.
+- **Playback:** what is playing now: the video as Windows decodes it, whether Dolby Vision is applied (and which
+  profile) or what is shown instead, the display's HDR state, the selected audio track as decoded and the selected
+  subtitles.
+
+`DVPlayer.exe --info input result.txt` writes the first two columns as text, without playing anything.
 
 ## Status line
 - **File:** what the file declares, read from its Dolby Vision configuration record (e.g. "Dolby Vision profile 8.1").

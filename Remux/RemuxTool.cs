@@ -29,6 +29,35 @@ internal static class RemuxTool
                     $"; {watch.ElapsedMilliseconds} ms\n");
                 return;
             }
+            if (mode == "--info")
+            {
+                // The info dialog's first two columns, as text (the third needs playback).
+                var text = new System.Text.StringBuilder();
+                void Write(string title, IEnumerable<InfoSection> sections)
+                {
+                    text.Append($"=== {title} ===\n");
+                    foreach (var s in sections)
+                    {
+                        text.Append($"\n[{s.Title}]\n");
+                        foreach (var (k, v) in s.Rows) text.Append($"  {k}: {v}\n");
+                    }
+                    text.Append('\n');
+                }
+                using var remux = MkvToMp4Stream.TryOpen(input, AudioTargets.Parse(Environment.GetEnvironmentVariable("DVPLAYER_CONVERT")), out string why);
+                if (remux != null)
+                {
+                    Write("File Details", MediaInfo.FileDetails(input, remux.Source, remux.Hdr10Plus));
+                    Write("Transformations", remux.Transformations());
+                }
+                else
+                {
+                    using IRemuxSource src = MkvToMp4Stream.IsMp4(input) ? Mp4File.Open(input) : MkvFile.Open(input);
+                    Write("File Details", MediaInfo.FileDetails(input, src, false));
+                    text.Append($"=== Transformations ===\nnone, Windows plays it directly: {why}\n");
+                }
+                File.WriteAllText(output, text.ToString());
+                return;
+            }
             if (mode == "--mf-transcode" && !input.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase))
             {
                 // Any other file: let Windows read it directly (to test what its readers accept).

@@ -39,6 +39,7 @@ internal sealed class MkvToMp4Stream : Stream
         public uint DvConfigType;
         public bool DvProfile7To81;      // frames are rewritten by DolbyVisionConverter
         public int NalLengthSize = 4;
+        public bool WindowsDecoder;      // converted although Windows has a decoder
     }
 
     private readonly IRemuxSource _mkv;
@@ -75,6 +76,13 @@ internal sealed class MkvToMp4Stream : Stream
     public IReadOnlyDictionary<ulong, string> ConversionLabels { get; private set; } = new Dictionary<ulong, string>();
 
     public AudioTarget ConversionTarget { get; }
+
+    /// <summary>What the remuxer reads (for the info dialog).</summary>
+    public IRemuxSource Source => _mkv;
+    /// <summary>True if the first frames carry HDR10+ dynamic metadata.</summary>
+    public bool Hdr10Plus { get; }
+    /// <summary>The Dolby Vision record written to the MP4 (after any conversion), or null.</summary>
+    public byte[]? OutputDvConfig => _tracks[0].DvConfig;
 
     /// <summary>E.g. "profile 7 (MEL) → 8.1" when the Dolby Vision metadata is converted, otherwise null.</summary>
     public string? DolbyVisionConversion { get; private set; }
@@ -161,6 +169,9 @@ internal sealed class MkvToMp4Stream : Stream
             }
         }
         if (!_tracks.Any(t => t.IsVideo)) throw new NotSupportedException("no HEVC or AVC video track");
+        if (_tracks[0].Mkv.CodecId == "V_MPEGH/ISO/HEVC")
+            Hdr10Plus = FramesOf(0).Where(f => f.Track == _tracks[0].Mkv.Number).Take(48)
+                                   .Any(f => MediaInfo.HasHdr10Plus(f.Data, _tracks[0].NalLengthSize));
         if (_tracks[0].DvProfile7To81)
         {
             string? el = null;
@@ -407,6 +418,7 @@ internal sealed class MkvToMp4Stream : Stream
                 _tracks.Remove(t);
                 continue;
             }
+            t.WindowsDecoder = windows;
             t.Entry = conv.Entry;
             t.Config = conv.Config;
             t.ObjectType = 0x40;
@@ -420,6 +432,97 @@ internal sealed class MkvToMp4Stream : Stream
         }
         ConversionLabels = labels;
         ConvertedTracks = described;
+    }
+
+    // ---------------------------------------------------------------- info
+
+    /// <summary>The "Transformations" column of the info dialog: everything the remuxer changes.</summary>
+    public List<InfoSection> Transformations()
+    {
+        var list = new List<InfoSection>();
+        bool mp4 = _mkv.Container == "MP4";
+        list.Add(new InfoSection("Container")
+            .Add("Conversion", (mp4 ? "MP4" : "Matroska (MKV)") + " → fragmented MP4, built in memory while playing (no temporary file)")
+            .Add("Why", mp4 ? "Dolby Vision profile 7 must become profile 8.1, which means rewriting the frames"
+                      : _tracks[0].DvConfig != null ? "Windows applies Dolby Vision only to MP4 files"
+                      : _tracks.Any(t => t.Converter != null) ? "audio Windows can't decode is converted while playing, which needs DV Player to read the file"
+                      : "DV Player reads Matroska itself, for a reliable seek index and all subtitle formats")
+            .Add("Fragments", $"{_mkv.Clusters.Count:N0} ({(mp4 ? "about a second each, starting at key frames" : "one per Matroska cluster")}); " +
+                              "one moof + mdat per track, each built when Windows reads that part")
+            .Add("Virtual MP4 size", MediaInfo.Bytes(Length))
+            .Add("Seeking", "segment index (sidx) and random access table (mfra) written for the key frames"));
+
+        var video = _tracks[0];
+        var m = video.Mkv;
+        var v = new InfoSection($"Video (track #{m.Number})")
+            .Add("Sample entry", video.Entry + (video.DvConfig != null ? $" with {FourCC(video.DvConfigType)}" : ""))
+            .Add("Frames", video.DvProfile7To81 ? "enhancement layer removed and RPU rewritten in every frame; the base layer is unchanged"
+                                                : "copied unchanged")
+            .Add("Timing", "decode times and composition offsets computed from the presentation times");
+        if (m.Primaries != null || m.Mastering != null || m.MaxCll != null)
+            v.Add("HDR metadata", string.Join(", ", new[]
+            {
+                m.Primaries != null || m.Transfer != null ? "colour description (colr)" : null,
+                m.Mastering != null ? "mastering display (mdcv)" : null,
+                m.MaxCll != null || m.MaxFall != null ? "content light level (clli)" : null,
+            }.Where(x => x != null)) + " written from the file's metadata");
+        list.Add(v);
+
+        if (video.DvConfig is { Length: >= 5 } dv)
+        {
+            var d = new InfoSection("Dolby Vision");
+            string record = $"{FourCC(video.DvConfigType)}: profile {MediaInfo.DvProfileName(dv[2] >> 1, dv[4] >> 4)}, level {((dv[2] & 1) << 5) | (dv[3] >> 3)}";
+            if (video.DvProfile7To81)
+            {
+                d.Add("Conversion", $"{DolbyVisionConversion}, with libdovi (the same as dovi_tool -m 2)");
+                bool mel = DolbyVisionConversion?.Contains("MEL") == true, fel = DolbyVisionConversion?.Contains("FEL") == true;
+                d.Add("Enhancement layer", "dropped: Windows can't compose it" +
+                      (mel ? "; minimal enhancement layer (MEL), so nothing visible is lost" : fel ? "; full enhancement layer (FEL): its extra detail is lost" : ""));
+                if ((_mkv as Mp4File)?.DualTrackDolbyVision == true)
+                    d.Add("RPU source", "moved from the enhancement layer track into the base layer frame with the same decode time (dual-track MP4)");
+                d.Add("RPU", "reshaping set to no-op for an HDR10 base layer; display management metadata (brightness, trims) kept");
+                d.Add("New record", record + ", HDR10-compatible base layer, no enhancement layer");
+            }
+            else
+            {
+                d.Add("Record", record + ", copied unchanged into the MP4 sample description");
+                d.Add("RPU", "copied unchanged inside the video frames");
+            }
+            list.Add(d);
+        }
+
+        var a = new InfoSection("Audio");
+        foreach (var t in _tracks.Skip(1))
+        {
+            string name = $"#{t.Mkv.Number} {MediaInfo.CodecName(t.Mkv.CodecId)}";
+            if (t.Converter is { } conv)
+            {
+                string target = conv.Target switch { AudioTarget.Flac => $"FLAC {conv.Bits} bit", AudioTarget.Aac => "AAC", _ => "Dolby Digital (AC-3)" };
+                a.Add(name, $"{conv.SourceChannels} ch → {target}, {conv.Channels} ch {conv.SampleRate / 1000.0:0.#} kHz" +
+                            (conv.BitRate > 0 ? $" {conv.BitRate / 1000} kb/s" : "") +
+                            $", converted with FFmpeg while playing ({(t.WindowsDecoder ? "Windows has a decoder, converted anyway" : $"Windows has no {conv.SourceName} decoder")})" +
+                            (conv.SourceChannels > conv.Channels ? "; downmixed" : ""));
+            }
+            else a.Add(name, "copied unchanged");
+        }
+        if (_tracks.Any(t => t.Converter != null))
+            a.Add("Conversion format", $"{(ConversionTarget == AudioTarget.Flac ? "FLAC" : ConversionTarget == AudioTarget.Aac ? "AAC" : "AC-3")} (changeable next to the audio track list); packets placed on a fixed grid so separately converted parts join seamlessly");
+        if (a.Rows.Count > 0) list.Add(a);
+
+        var subs = new InfoSection("Subtitles");
+        foreach (var t in SubtitleTracks)
+            subs.Add($"#{t.Number} {(_mkv.Container == "MP4" && t.CodecId == "S_TEXT/UTF8" ? "MP4 timed text" : MediaInfo.CodecName(t.CodecId))}", t.IsImage
+                ? "decoded to pictures by DV Player when shown, drawn over the video"
+                : "read by DV Player from the file and drawn as text over the video (styling not kept)");
+        if (subs.Rows.Count > 0) list.Add(subs);
+
+        if (SkippedTracks.Count > 0)
+        {
+            var skipped = new InfoSection("Left out");
+            foreach (var reason in SkippedTracks) skipped.Add("Track", reason);
+            list.Add(skipped);
+        }
+        return list;
     }
 
     // ---------------------------------------------------------------- header boxes

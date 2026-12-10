@@ -63,7 +63,8 @@ public sealed partial class MainWindow : Window
     private bool _video10Bit;      // HEVC Main10: almost always HDR10 / HLG / Dolby Vision
     private bool _dialogOpen;
     private string? _hdrKind;       // "HDR10 / HDR10+" or "HLG", from the video's transfer function
-    private bool _hdrOffered;       // the "HDR is off" dialog was considered for the current file
+    private bool _hdrOffered;
+    private string _directReason = ""; // why the file is played directly (not remuxed), for the info dialog       // the "HDR is off" dialog was considered for the current file
 
     // MKV files are remuxed to MP4 on the fly (see MkvToMp4Stream): Windows applies Dolby Vision only to MP4.
     private MkvToMp4Stream? _remux;
@@ -279,6 +280,7 @@ public sealed partial class MainWindow : Window
     private async Task<MediaSource> CreateSourceAsync(string path)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
+        _directReason = "";
         if ((ext is ".mkv" or ".mk3d" || MkvToMp4Stream.IsMp4(path)) && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
         {
             string reason = "";
@@ -291,7 +293,11 @@ public sealed partial class MainWindow : Window
                 return MediaSource.CreateFromStream(new RemuxRandomAccessStream(remux), "video/mp4");
             }
             AppLog.Write($"not remuxed, Windows plays the file directly: {reason}");
+            _directReason = reason;
         }
+        if (_directReason.Length == 0)
+            _directReason = Environment.GetEnvironmentVariable("DVPLAYER_REMUX") == "0" ? "remuxing is turned off (DVPLAYER_REMUX=0)"
+                          : "not an MKV or MP4 file: Windows reads it directly";
         var file = await StorageFile.GetFileFromPathAsync(path);
         return MediaSource.CreateFromStorageFile(file);
     }
@@ -1104,6 +1110,301 @@ public sealed partial class MainWindow : Window
             await ShowMessageAsync("Could not turn HDR on", "Windows did not switch this display to HDR. You can turn it on in Settings > System > Display > Use HDR.");
     }
 
+    // ------------------------------------------------------------------ info dialog
+
+    /// <summary>Three columns: what the file contains, what DV Player changes, and what is playing now.</summary>
+    private async Task ShowInfoAsync()
+    {
+        if (_dialogOpen || Root.XamlRoot == null) return;
+        if (_path == null) { await ShowMessageAsync("No file open", "Open a video to see its details."); return; }
+        _dialogOpen = true;
+        try
+        {
+            string path = _path;
+            var playback = PlaybackInfo();      // now, before anything changes
+            var transformations = TransformationInfo();
+            var details = await Task.Run(() => FileInfoSections(path));
+            details.AddRange(ExternalSubtitleInfo());
+            if (_item != null && details.Count == 1) details.AddRange(WindowsStreamInfo());
+
+            double width = Math.Min(1500, Math.Max(700, Root.ActualWidth - 80));
+            var grid = new Grid { ColumnSpacing = 28, Width = width - 64 };
+            var columns = new[] { ("File Details", details), ("Transformations", transformations), ("Playback", playback) };
+            for (int i = 0; i < columns.Length; i++)
+            {
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var column = InfoColumn(columns[i].Item1, columns[i].Item2);
+                Grid.SetColumn(column, i);
+                grid.Children.Add(column);
+            }
+            var dialog = new ContentDialog
+            {
+                Title = Path.GetFileName(path),
+                Content = new ScrollViewer { Content = grid, MaxHeight = Math.Max(300, Root.ActualHeight - 220), Padding = new Thickness(0, 0, 16, 0) },
+                CloseButtonText = "Close",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Root.XamlRoot,
+            };
+            dialog.Resources["ContentDialogMaxWidth"] = width;
+            dialog.Resources["ContentDialogMaxHeight"] = Root.ActualHeight;
+            await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"info dialog failed: {ex}");
+        }
+        finally
+        {
+            _dialogOpen = false;
+            FocusVideo();
+        }
+    }
+
+    private static StackPanel InfoColumn(string title, List<InfoSection> sections)
+    {
+        var panel = new StackPanel { Spacing = 2 };
+        panel.Children.Add(new TextBlock { Text = title, Style = (Style)Application.Current.Resources["SubtitleTextBlockStyle"], Margin = new Thickness(0, 0, 0, 4) });
+        if (sections.Count == 0)
+            panel.Children.Add(new TextBlock { Text = "Nothing", Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"] });
+        foreach (var section in sections)
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text = section.Title, Style = (Style)Application.Current.Resources["BodyStrongTextBlockStyle"],
+                Margin = new Thickness(0, 12, 0, 2), TextWrapping = TextWrapping.Wrap,
+            });
+            foreach (var (key, value) in section.Rows)
+            {
+                var row = new Grid { ColumnSpacing = 10 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
+                var k = new TextBlock { Text = key, TextWrapping = TextWrapping.Wrap, Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"], IsTextSelectionEnabled = true };
+                var v = new TextBlock { Text = value, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+                Grid.SetColumn(v, 1);
+                row.Children.Add(k);
+                row.Children.Add(v);
+                panel.Children.Add(row);
+            }
+        }
+        return panel;
+    }
+
+    /// <summary>
+    /// The file's container and streams: from the remuxer if it is reading the file, otherwise read now (MKV / MP4
+    /// headers and the first cluster; other containers only get the general facts).
+    /// </summary>
+    private List<InfoSection> FileInfoSections(string path)
+    {
+        if (_remux is { } remux) return MediaInfo.FileDetails(path, remux.Source, remux.Hdr10Plus);
+        IRemuxSource? source = null;
+        try
+        {
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            if (ext is ".mkv" or ".mk3d" or ".webm") source = MkvFile.Open(path);
+            else if (MkvToMp4Stream.IsMp4(path)) source = Mp4File.Open(path);
+            bool hdr10Plus = false;
+            if (source?.Tracks.FirstOrDefault(t => t.Type == Remux.MkvTrack.Video) is { CodecId: "V_MPEGH/ISO/HEVC" } video && source.Clusters.Count > 0)
+            {
+                int lengthSize = video.CodecPrivate is { Length: > 21 } c ? (c[21] & 3) + 1 : 4;
+                hdr10Plus = source.ReadFrames(0).Where(f => f.Track == video.Number).Take(48).Any(f => MediaInfo.HasHdr10Plus(f.Data, lengthSize));
+            }
+            return MediaInfo.FileDetails(path, source, hdr10Plus);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"info: could not read the file's structure: {ex.Message}");
+            var sections = MediaInfo.FileDetails(path, null, false);
+            sections[0].Add("Streams", $"could not be read by DV Player ({ex.Message})");
+            return sections;
+        }
+        finally
+        {
+            if (source != _remux?.Source) source?.Dispose();
+        }
+    }
+
+    private List<InfoSection> ExternalSubtitleInfo()
+    {
+        var list = new List<InfoSection>();
+        for (int i = 0; i < _externalSubs.Count; i++)
+            list.Add(new InfoSection($"External subtitles {i + 1}")
+                .Add("File", _externalSubs[i].Name)
+                .Add("Format", Path.GetExtension(_externalSubs[i].Name).TrimStart('.').ToUpperInvariant())
+                .Add("Lines", _externalSubs[i].Cues.Count.ToString("N0")));
+        return list;
+    }
+
+    /// <summary>For containers DV Player doesn't read: the streams as Windows lists them.</summary>
+    private List<InfoSection> WindowsStreamInfo()
+    {
+        var list = new List<InfoSection>();
+        if (_item == null) return list;
+        for (int i = 0; i < _item.VideoTracks.Count; i++)
+        {
+            var s = new InfoSection($"Video {i + 1} (as Windows reports it)");
+            try
+            {
+                var p = _item.VideoTracks[i].GetEncodingProperties();
+                s.Add("Format", SubtypeName(p.Subtype)).Add("Resolution", $"{p.Width} × {p.Height}");
+                if (p.FrameRate.Denominator > 0) s.Add("Frame rate", $"{p.FrameRate.Numerator / (double)p.FrameRate.Denominator:0.###} fps");
+                if (p.Bitrate > 0) s.Add("Bitrate", MediaInfo.Rate(p.Bitrate));
+            }
+            catch { }
+            list.Add(s);
+        }
+        for (int i = 0; i < _item.AudioTracks.Count; i++)
+        {
+            var t = _item.AudioTracks[i];
+            var s = new InfoSection($"Audio {i + 1} (as Windows reports it)").Add("Title", t.Name).Add("Language", MediaInfo.Language(t.Language));
+            try
+            {
+                var p = t.GetEncodingProperties();
+                s.Add("Format", SubtypeName(p.Subtype)).Add("Channels", $"{p.ChannelCount} ({MediaInfo.ChannelLayout((int)p.ChannelCount)})")
+                 .Add("Sample rate", $"{p.SampleRate / 1000.0:0.###} kHz");
+                if (p.Bitrate > 0) s.Add("Bitrate", MediaInfo.Rate(p.Bitrate));
+            }
+            catch { }
+            list.Add(s);
+        }
+        for (int i = 0; i < _item.TimedMetadataTracks.Count; i++)
+        {
+            var t = _item.TimedMetadataTracks[i];
+            list.Add(new InfoSection($"Subtitles {i + 1} (as Windows reports it)").Add("Title", t.Label).Add("Language", MediaInfo.Language(t.Language)).Add("Kind", t.TimedMetadataKind.ToString()));
+        }
+        return list;
+    }
+
+    private List<InfoSection> TransformationInfo()
+    {
+        var list = _remux?.Transformations() ?? new List<InfoSection>
+        {
+            new InfoSection("Container").Add("Conversion", "none: Windows reads the file directly").Add("Why", _directReason),
+            new InfoSection("Video").Add("Frames", "decoded by Windows as stored in the file"),
+            new InfoSection("Audio").Add("Tracks", "decoded by Windows as stored in the file"),
+        };
+        var subs = new InfoSection("Subtitle display (DV Player)");
+        if (_remux == null && _item?.TimedMetadataTracks.Count > 0)
+            subs.Add("Embedded subtitles", "Windows parses them; DV Player draws them over the video");
+        if (_externalSubs.Count > 0) subs.Add("External files", $"{_externalSubs.Count} parsed by DV Player");
+        subs.Add("Drawing", "by DV Player over the video (not by Windows), so an offset can be applied; text on a translucent box");
+        subs.Add("Offset", Offset == 0 ? "none" : $"{Offset:+0.0;-0.0} s");
+        list.Add(subs);
+        return list;
+    }
+
+    /// <summary>What is playing right now: the video, its HDR / Dolby Vision handling, the audio and the subtitles.</summary>
+    private List<InfoSection> PlaybackInfo()
+    {
+        var list = new List<InfoSection>();
+        var session = _player.PlaybackSession;
+        var v = new InfoSection("Video");
+        v.Add("State", $"{session.PlaybackState}, {MediaInfo.Time(session.Position.TotalSeconds)} of {MediaInfo.Time(session.NaturalDuration.TotalSeconds)}");
+        v.Add("Read from", _remux != null ? $"the in-memory MP4 DV Player builds from the {_remux.Container} file" : "the file, by Windows directly");
+        if (_item is { VideoTracks.Count: > 0 })
+        {
+            var t = _item.VideoTracks[0];
+            try
+            {
+                var p = t.GetEncodingProperties();
+                v.Add("Format", $"{SubtypeName(p.Subtype)}{(p.ProfileId == 2 ? " Main 10" : p.ProfileId == 1 ? " Main" : "")}");
+                v.Add("Resolution", $"{p.Width} × {p.Height} (shown as {session.NaturalVideoWidth} × {session.NaturalVideoHeight})");
+                if (p.FrameRate.Denominator > 0) v.Add("Frame rate", $"{p.FrameRate.Numerator / (double)p.FrameRate.Denominator:0.###} fps");
+                if (p.Bitrate > 0) v.Add("Bitrate", MediaInfo.Rate(p.Bitrate));
+                v.Add("Transfer", _hdrKind != null ? $"PQ / HLG ({_hdrKind})" : "SDR or not reported");
+            }
+            catch { }
+            v.Add("Decoder", SafeStatus(() => t.SupportInfo.DecoderStatus) + " (Windows' HEVC / AVC decoder, hardware-accelerated when available)");
+        }
+        list.Add(v);
+
+        var hdr = new InfoSection("HDR and Dolby Vision");
+        if (_fileDv != null)
+        {
+            bool mp4 = MkvToMp4Stream.IsMp4(_path ?? "") || _remux != null;
+            bool plugin = DolbyVisionPluginLoaded();
+            byte[]? used = _remux?.OutputDvConfig;
+            int profile = used is { Length: >= 5 } u ? u[2] >> 1 : _fileDv.Profile;
+            int compat = used is { Length: >= 5 } u2 ? u2[4] >> 4 : _fileDv.Compatibility;
+            int level = used is { Length: >= 5 } u3 ? ((u3[2] & 1) << 5) | (u3[3] >> 3) : _fileDv.Level;
+            bool active = mp4 && plugin && !(profile == 7 && _remux == null);
+            hdr.Add("Dolby Vision", active ? "active" : "not applied");
+            if (active)
+            {
+                hdr.Add("Applied by", "Windows' Dolby Vision plugin (Dolby Vision Extensions), which reads the RPU in every frame");
+                hdr.Add("Profile used", $"{MediaInfo.DvProfileName(profile, compat)}, level {level}" + (_remux?.DolbyVisionConversion is { } c ? $" (converted from {c})" : ""));
+                hdr.Add("Base layer", compat == 0 ? "none (Dolby Vision only)" : $"{_fileDv.BaseLayer}, shaped by the Dolby Vision metadata");
+            }
+            else
+                hdr.Add("Why not", !mp4 ? "Windows applies Dolby Vision only to MP4; this file is played directly"
+                                 : !plugin ? "Windows' Dolby Vision plugin is not loaded (install Dolby Vision Extensions)"
+                                 : "profile 7 can't be shown by Windows and was not converted")
+                   .Add("Shown instead", _fileDv.BaseLayer);
+        }
+        else hdr.Add("Dolby Vision", "none in this file");
+        if (_hdrKind != null) hdr.Add("HDR video", _hdrKind + (_remux?.Hdr10Plus == true ? " (the file also carries HDR10+ metadata; Windows uses the static HDR10 metadata)" : ""));
+        var display = HdrDisplay.StateForWindow(_hwnd);
+        hdr.Add("Display", display switch
+        {
+            { Supported: true, Enabled: true } => "HDR on: the video is shown in HDR",
+            { Supported: true, Enabled: false } => "HDR off: Windows tone-maps HDR video to SDR (turn on Use HDR in Settings > Display)",
+            { Supported: false } => "not HDR-capable: Windows tone-maps HDR video to SDR",
+            _ => "unknown",
+        });
+        list.Add(hdr);
+
+        var a = new InfoSection("Audio");
+        int sel = _item?.AudioTracks.SelectedIndex ?? -1;
+        if (_item != null && sel >= 0 && sel < _item.AudioTracks.Count)
+        {
+            var t = _item.AudioTracks[sel];
+            a.Add("Track", (AudioBox.SelectedItem as Choice)?.Text);
+            a.Add("Language", MediaInfo.Language(t.Language));
+            try
+            {
+                var p = t.GetEncodingProperties();
+                a.Add("Format decoded", SubtypeName(p.Subtype));
+                a.Add("Channels", $"{p.ChannelCount} ({MediaInfo.ChannelLayout((int)p.ChannelCount)})");
+                a.Add("Sample rate", $"{p.SampleRate / 1000.0:0.###} kHz" + (p.BitsPerSample > 0 ? $", {p.BitsPerSample} bit" : ""));
+                if (p.Bitrate > 0) a.Add("Bitrate", MediaInfo.Rate(p.Bitrate));
+            }
+            catch { }
+            if (_remux != null && sel < _remux.AudioTrackNumbers.Count && _remux.ConversionLabels.TryGetValue(_remux.AudioTrackNumbers[sel], out var label))
+                a.Add("Source", $"{label}: converted by DV Player while playing");
+            else a.Add("Source", "as stored in the file");
+            a.Add("Decoder", SafeStatus(() => t.SupportInfo.DecoderStatus));
+            a.Add("Volume", _player.IsMuted ? "muted" : $"{_player.Volume * 100:0} %");
+        }
+        else a.Add("Track", "none");
+        list.Add(a);
+
+        var s = new InfoSection("Subtitles");
+        var choice = SubsBox.SelectedItem as Choice;
+        if (choice == null || (choice.Embedded < 0 && choice.External < 0 && choice.Remuxed == 0)) s.Add("Track", "off");
+        else
+        {
+            s.Add("Track", choice.Text);
+            if (choice.Remuxed > 0 && _remux?.SubtitleTracks.FirstOrDefault(t => t.Number == choice.Remuxed) is { } rt)
+            {
+                s.Add("Format", MediaInfo.CodecName(rt.CodecId)).Add("Language", MediaInfo.Language(rt.Language)).Add("Title", rt.Name);
+                s.Add("Read by", rt.IsImage ? "DV Player (pictures decoded when shown)" : "DV Player, from the remuxed file");
+                s.Add(rt.IsImage ? "Pictures read so far" : "Lines read so far", (rt.IsImage ? _images.Count : _cues.Count).ToString("N0") + " (they arrive as the file is read, a little ahead of playback)");
+            }
+            else if (choice.Embedded >= 0 && _activeTrack != null)
+            {
+                s.Add("Kind", _activeTrack.TimedMetadataKind == TimedMetadataKind.ImageSubtitle ? "image subtitles" : "text subtitles");
+                s.Add("Language", MediaInfo.Language(_activeTrack.Language)).Add("Read by", "Windows (cues handed to DV Player as playback reaches them)");
+            }
+            else if (choice.External >= 0 && choice.External < _externalSubs.Count)
+            {
+                s.Add("File", _externalSubs[choice.External].Name).Add("Read by", "DV Player");
+                s.Add("Lines", _externalSubs[choice.External].Cues.Count.ToString("N0"));
+            }
+            s.Add("Drawn by", "DV Player, over the video").Add("Offset", Offset == 0 ? "none" : $"{Offset:+0.0;-0.0} s");
+        }
+        list.Add(s);
+        return list;
+    }
+
     // ------------------------------------------------------------------ control events
 
     private void OnOpenClick(object sender, RoutedEventArgs e) => BrowseForMedia();
@@ -1111,6 +1412,7 @@ public sealed partial class MainWindow : Window
     private void OnForwardClick(object sender, RoutedEventArgs e) { Skip(SkipStep); FocusVideo(); }
     private void OnPlayClick(object sender, RoutedEventArgs e) { TogglePlay(); FocusVideo(); }
     private void OnFullscreenClick(object sender, RoutedEventArgs e) { ToggleFullscreen(); FocusVideo(); }
+    private void OnInfoClick(object sender, RoutedEventArgs e) => _ = ShowInfoAsync();
     private void OnLoadSubsClick(object sender, RoutedEventArgs e) => BrowseForSubtitles();
     // The ComboBox focuses itself after closing; move focus afterwards so the shortcut keys work again.
     private void OnDropDownClosed(object? sender, object e) =>
@@ -1159,6 +1461,7 @@ public sealed partial class MainWindow : Window
             case VirtualKey.F11: ToggleFullscreen(); break;
             case VirtualKey.Escape when _fullscreen: ToggleFullscreen(); break;
             case VirtualKey.O when ctrl: BrowseForMedia(); break;
+            case VirtualKey.I when !editing && !ctrl: _ = ShowInfoAsync(); break;
             case (VirtualKey)219 when !editing: NudgeOffset(-0.1); break; // [
             case (VirtualKey)221 when !editing: NudgeOffset(0.1); break;  // ]
             default: handled = false; break;

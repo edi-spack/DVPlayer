@@ -15,7 +15,11 @@ internal sealed class MkvTrack
     public string Language = "eng";
     public bool Enabled = true;
     public bool Default = true;
+    public bool Forced;
     public ulong DefaultDurationNs;
+    public ulong Uid;
+    public long? Bitrate;       // bits per second, if the file says (Matroska statistics tags) or it was counted (MP4)
+    public long? FrameCount;
 
     // video
     public int PixelWidth, PixelHeight, DisplayWidth, DisplayHeight;
@@ -27,6 +31,7 @@ internal sealed class MkvTrack
     // audio
     public double SampleRate = 8000;
     public int Channels = 1;
+    public int BitDepth;
 
     // content encodings
     public byte[]? StripHeader; // header stripping: these bytes were removed from the start of every frame
@@ -46,6 +51,8 @@ internal readonly record struct MkvFrame(ulong Track, long Timestamp, bool Key, 
 internal interface IRemuxSource : IDisposable
 {
     string Container { get; }                     // "MKV" / "MP4"
+    /// <summary>Container-level facts for the info dialog (title, writing application, brands, ...).</summary>
+    List<(string Key, string Value)> General { get; }
     ulong TimestampScale { get; }                 // ns per timestamp unit
     double Duration { get; }                      // in timestamp units
     List<MkvTrack> Tracks { get; }
@@ -64,6 +71,7 @@ internal interface IRemuxSource : IDisposable
 internal sealed class MkvFile : IRemuxSource
 {
     public string Container => "MKV";
+    public List<(string Key, string Value)> General { get; } = new();
     private const uint IdEbml = 0x1A45DFA3, IdSegment = 0x18538067, IdInfo = 0x1549A966, IdTracks = 0x1654AE6B,
         IdCues = 0x1C53BB6B, IdCluster = 0x1F43B675, IdTimestamp = 0xE7;
 
@@ -153,6 +161,7 @@ internal sealed class MkvFile : IRemuxSource
                 case IdInfo: ParseInfo(ReadAt(dataStart, (int)size)); break;
                 case IdTracks: ParseTracks(ReadAt(dataStart, (int)size)); break;
                 case IdCues when size < 64 * 1024 * 1024: ParseCues(ReadAt(dataStart, (int)size)); break;
+                case 0x1254C367 when size < 16 * 1024 * 1024: ParseTags(ReadAt(dataStart, (int)size)); break; // Tags
                 case IdCluster: Clusters.Add(new MkvCluster(pos, hl + size, ReadClusterTimestamp(dataStart, size))); break;
             }
             pos = dataStart + size;
@@ -193,8 +202,19 @@ internal sealed class MkvFile : IRemuxSource
     {
         foreach (var e in Ebml.Children(b, 0, b.Length))
         {
-            if (e.Id == 0x2AD7B1) TimestampScale = Math.Max(1, Ebml.UInt(Ebml.Data(b, e)));
-            else if (e.Id == 0x4489) Duration = Ebml.Float(Ebml.Data(b, e));
+            var d = Ebml.Data(b, e);
+            switch (e.Id)
+            {
+                case 0x2AD7B1: TimestampScale = Math.Max(1, Ebml.UInt(d)); break;
+                case 0x4489: Duration = Ebml.Float(d); break;
+                case 0x7BA9: General.Add(("Title", Ebml.String(d))); break;
+                case 0x4D80: General.Add(("Muxing application", Ebml.String(d))); break;
+                case 0x5741: General.Add(("Writing application", Ebml.String(d))); break;
+                case 0x4461 when d.Length == 8: // nanoseconds since 2001-01-01
+                    var date = new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddTicks(System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(d) / 100);
+                    General.Add(("Encoded", date.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")));
+                    break;
+            }
         }
     }
 
@@ -243,6 +263,8 @@ internal sealed class MkvFile : IRemuxSource
                     case 0x22B59C: t.Language = Ebml.String(d); break;
                     case 0xB9: t.Enabled = Ebml.UInt(d) != 0; break;
                     case 0x88: t.Default = Ebml.UInt(d) != 0; break;
+                    case 0x55AA: t.Forced = Ebml.UInt(d) != 0; break;
+                    case 0x73C5: t.Uid = Ebml.UInt(d); break;
                     case 0x23E383: t.DefaultDurationNs = Ebml.UInt(d); break;
                     case 0xE0: ParseVideo(b, e, t); break;
                     case 0xE1: ParseAudio(b, e, t); break;
@@ -303,6 +325,36 @@ internal sealed class MkvFile : IRemuxSource
         }
     }
 
+    /// <summary>Statistics tags (mkvmerge writes BPS and NUMBER_OF_FRAMES for every track).</summary>
+    private void ParseTags(byte[] b)
+    {
+        foreach (var tag in Ebml.Children(b, 0, b.Length).Where(e => e.Id == 0x7373))
+        {
+            ulong uid = 0;
+            var simple = new List<(string Name, string Value)>();
+            foreach (var e in Ebml.Children(b, tag.DataStart, tag.End))
+            {
+                if (e.Id == 0x63C0)
+                    foreach (var x in Ebml.Children(b, e.DataStart, e.End))
+                        if (x.Id == 0x63C5) uid = Ebml.UInt(Ebml.Data(b, x));
+                if (e.Id == 0x67C8)
+                {
+                    string? name = null, value = null;
+                    foreach (var x in Ebml.Children(b, e.DataStart, e.End))
+                        if (x.Id == 0x45A3) name = Ebml.String(Ebml.Data(b, x));
+                        else if (x.Id == 0x4487) value = Ebml.String(Ebml.Data(b, x));
+                    if (name != null && value != null) simple.Add((name, value));
+                }
+            }
+            if (uid == 0 || Tracks.Find(t => t.Uid == uid) is not { } track) continue;
+            foreach (var (name, value) in simple)
+            {
+                if (name == "BPS" && long.TryParse(value, out long bps)) track.Bitrate = bps;
+                else if (name == "NUMBER_OF_FRAMES" && long.TryParse(value, out long n)) track.FrameCount = n;
+            }
+        }
+    }
+
     private static void ParseAudio(byte[] b, Ebml.Element audio, MkvTrack t)
     {
         foreach (var e in Ebml.Children(b, audio.DataStart, audio.End))
@@ -310,6 +362,7 @@ internal sealed class MkvFile : IRemuxSource
             var d = Ebml.Data(b, e);
             if (e.Id == 0xB5) t.SampleRate = Ebml.Float(d);
             else if (e.Id == 0x9F) t.Channels = (int)Ebml.UInt(d);
+            else if (e.Id == 0x6264) t.BitDepth = (int)Ebml.UInt(d);
         }
     }
 

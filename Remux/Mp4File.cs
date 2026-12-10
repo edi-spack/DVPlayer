@@ -42,6 +42,7 @@ internal sealed class Mp4File : IRemuxSource
     private readonly List<Track> _tracks = new();
 
     public string Container => "MP4";
+    public List<(string Key, string Value)> General { get; } = new();
     public ulong TimestampScale => 1000; // ns per unit: microseconds
     public double Duration { get; private set; }
     public List<MkvTrack> Tracks { get; } = new();
@@ -148,8 +149,16 @@ internal sealed class Mp4File : IRemuxSource
                 firstMoof = p;
                 if (moov != null) break; // fragments follow the header: read them only if the file is accepted
             }
+            if (type == "ftyp" && size >= 16 && size < 4096)
+            {
+                var f = ReadAt(p, (int)size);
+                General.Add(("Major brand", Encoding.ASCII.GetString(f, 8, 4).Trim()));
+                var brands = Enumerable.Range(0, (int)(size - 16) / 4).Select(i => Encoding.ASCII.GetString(f, 16 + 4 * i, 4).Trim()).Where(x => x.Length > 0);
+                General.Add(("Compatible brands", string.Join(", ", brands)));
+            }
             if (type == "moov")
             {
+                General.Add(("Index (moov)", $"{MediaInfo.Bytes(size)}, at the {(p < length / 2 ? "start" : "end")} of the file"));
                 if (size > 512 << 20) throw new NotSupportedException("MP4 header too large");
                 moov = ReadAt(p, (int)size);
             }
@@ -158,7 +167,14 @@ internal sealed class Mp4File : IRemuxSource
         if (moov == null) throw new InvalidDataException("no moov box");
         var root = Children(moov, 0, moov.Length).First();
         long movieTimescale = 1000;
-        if (Find(moov, root, "mvhd") is { } mvhd) movieTimescale = U32(moov, mvhd.Start + (moov[mvhd.Start] == 1 ? 20 : 12));
+        if (Find(moov, root, "mvhd") is { } mvhd)
+        {
+            bool v1 = moov[mvhd.Start] == 1;
+            movieTimescale = U32(moov, mvhd.Start + (v1 ? 20 : 12));
+            long duration = v1 ? (long)U64(moov, mvhd.Start + 24) : U32(moov, mvhd.Start + 16);
+            if (movieTimescale > 0) Duration = duration * (double)Unit / movieTimescale;
+        }
+        General.Add(("Layout", firstMoof >= 0 ? "fragmented (moof + mdat pieces)" : "regular (one index for the whole file)"));
 
         foreach (var trak in Children(moov, root.Start, root.End).Where(c => c.Type == "trak"))
             if (ParseTrack(moov, trak, movieTimescale) is { } t)
@@ -203,6 +219,13 @@ internal sealed class Mp4File : IRemuxSource
             if (t.Info.Type == MkvTrack.Video && t.Dts.Length > 1)
                 t.Info.DefaultDurationNs = (ulong)((t.Dts[^1] - t.Dts[0]) * 1_000_000_000.0 / t.Timescale / (t.Dts.Length - 1));
         BuildClusters();
+        if (DualTrackDolbyVision) General.Add(("Dolby Vision layout", "dual-track (enhancement layer in its own track)"));
+        foreach (var t in _tracks.Concat(_tracks.Where(x => x.Enhancement != null).Select(x => x.Enhancement!)))
+        {
+            t.Info.FrameCount = t.Sizes.Length;
+            double seconds = t.Dts.Length > 1 ? (t.Dts[^1] - t.Dts[0] + (t.Dts[^1] - t.Dts[^2])) / (double)t.Timescale : 0;
+            if (seconds > 0) t.Info.Bitrate = (long)(t.Sizes.Sum(x => (long)x) * 8 / seconds);
+        }
     }
 
     private Track? ParseTrack(byte[] b, Box trak, long movieTimescale)
@@ -299,6 +322,8 @@ internal sealed class Mp4File : IRemuxSource
         int version = U16(b, entry.Start + 8);
         info.Channels = U16(b, entry.Start + 16);
         info.SampleRate = U32(b, entry.Start + 24) >> 16;
+        if (info.SampleRate == 0 && entry.Type == "mlpa") info.SampleRate = U32(b, entry.Start + 24); // TrueHD: a plain 32-bit rate
+        if (entry.Type is "fLaC" or "ipcm" or "lpcm" or "twos" or "sowt") info.BitDepth = U16(b, entry.Start + 18); // else a placeholder
         int children = entry.Start + 28 + (version == 1 ? 16 : version == 2 ? 36 : 0);
         info.CodecId = entry.Type switch
         {

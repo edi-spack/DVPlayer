@@ -214,11 +214,17 @@
                             ToolTipService.ToolTip="Volume (Up / Down arrows)" />
                 </StackPanel>
 
-                <Button Grid.Column="8"
-                        Click="OnFullscreenClick"
-                        ToolTipService.ToolTip="Fullscreen (F, F11 or double-click the video; Esc to leave)">
-                    <SymbolIcon x:Name="FullscreenIcon" Symbol="FullScreen" />
-                </Button>
+                <StackPanel Grid.Column="8" Orientation="Horizontal" Spacing="4">
+                    <Button Click="OnInfoClick"
+                            AutomationProperties.Name="Info"
+                            ToolTipService.ToolTip="File, transformation and playback details (I)">
+                        <FontIcon Glyph="&#xE946;" FontSize="16" />
+                    </Button>
+                    <Button Click="OnFullscreenClick"
+                            ToolTipService.ToolTip="Fullscreen (F, F11 or double-click the video; Esc to leave)">
+                        <SymbolIcon x:Name="FullscreenIcon" Symbol="FullScreen" />
+                    </Button>
+                </StackPanel>
             </Grid>
 
             <!-- Status line -->

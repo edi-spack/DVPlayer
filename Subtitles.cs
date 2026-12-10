@@ -201,6 +201,8 @@ internal sealed class ImageCueStore
 {
     private readonly List<ImageSub> _subs = new();
 
+    public int Count => _subs.Count;
+
     public void Clear()
     {
         foreach (var s in _subs) { s.Image?.Dispose(); s.Image = null; }
