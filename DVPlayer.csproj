@@ -30,6 +30,8 @@
   <!-- FFmpeg (LGPL), used only to convert audio Windows can't decode; get-ffmpeg.cmd downloads it. -->
   <ItemGroup>
     <None Include="ffmpeg\*.dll;ffmpeg\LICENSE.txt" Link="ffmpeg\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- libdovi (MIT), converts Dolby Vision profile 7 metadata to 8.1; get-libdovi.cmd downloads it. -->
+    <None Include="dovi\dovi.dll;dovi\LICENSE.txt" Link="dovi\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

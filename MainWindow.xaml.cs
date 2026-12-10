@@ -427,6 +427,7 @@ public sealed partial class MainWindow : Window
         if (_fileInfo.Length > 0) parts.Add("File: " + _fileInfo);
         if (_videoInfo.Length > 0) parts.Add("Windows: " + DescribeWindowsVideo());
         if (_remux != null) parts.Add("MKV remuxed to MP4 by DV Player");
+        if (_remux?.DolbyVisionConversion is { } dvc) parts.Add($"Dolby Vision {dvc}");
         if (_remux is { ConvertedTracks.Count: > 0 } && _item != null)
         {
             int a = _item.AudioTracks.SelectedIndex;
@@ -455,6 +456,8 @@ public sealed partial class MainWindow : Window
         bool mp4 = ext is ".mp4" or ".m4v" or ".mov" || _remux != null;
         if (!mp4)
             return $"{_videoInfo}, {_fileDv.BaseLayer} (no Dolby Vision: Windows applies it only to MP4)";
+        if (_fileDv.Profile == 7 && _remux?.DolbyVisionConversion == null)
+            return $"{_videoInfo}, {_fileDv.BaseLayer} (Windows can't show Dolby Vision profile 7; in MKV files DV Player converts it to 8.1 when libdovi is installed)";
         return DolbyVisionPluginLoaded()
             ? $"Dolby Vision active · {_videoInfo}"
             : $"{_videoInfo}, {_fileDv.BaseLayer} (Dolby Vision plugin not loaded: install Dolby Vision Extensions)";

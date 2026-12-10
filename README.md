@@ -11,13 +11,15 @@ Windows' own media pipeline — the same one "Movies & TV" and "Media Player" us
 - To build: .NET 8 SDK (the Windows App SDK comes from NuGet) (`winget install Microsoft.DotNet.SDK.8`)
 
 ## Build
-Double-click `build.cmd` (or run `get-ffmpeg.cmd`, then `dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained false -o publish`).
+Double-click `build.cmd` (or run `get-ffmpeg.cmd` and `get-libdovi.cmd`, then `dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained false -o publish`).
 The player is `publish\DVPlayer.exe`; keep the whole `publish` folder together (it holds the Windows App SDK runtime,
-the app's UI resources and the `ffmpeg` folder). You can set it as "Open with" for .mkv/.mp4.
+the app's UI resources and the `ffmpeg` and `dovi` folders). You can set it as "Open with" for .mkv/.mp4.
 
 `get-ffmpeg.cmd` downloads FFmpeg 8.1 (LGPL build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds))
 once into `ffmpeg\` and keeps `avcodec-62.dll`, `avutil-60.dll`, `swresample-6.dll` (about 95 MB) and FFmpeg's
-licence. They are not in the repository. Without them, DTS and TrueHD tracks are left out of remuxed MKV files.
+licence. `get-libdovi.cmd` downloads libdovi 3.4.0 (`dovi.dll`, 0.5 MB, from
+[quietvoid/dovi_tool](https://github.com/quietvoid/dovi_tool)) into `dovi\`. Neither is in the repository. Without
+FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi, Dolby Vision profile 7 plays as HDR10.
 
 ## Controls
 | Action | Mouse | Keyboard |
@@ -72,6 +74,18 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
   threads and checks that the bytes always match (result in `input.mkv.verify.log`). `--remux` also saves the
   image subtitles it finds as PNG files next to the output.
 
+## Dolby Vision profile 7
+Profile 7 (UHD Blu-ray) has an HDR10 base layer plus an enhancement layer that a dual-layer decoder combines with it.
+Windows' Dolby Vision Extensions only handle single-layer Dolby Vision (profiles 5 and 8), so on their own they show
+profile 7 as plain HDR10. In a remuxed MKV, DV Player converts profile 7 to profile 8.1 while it plays, the same as
+`dovi_tool -m 2 convert --discard`: the enhancement layer's NAL units are dropped, each frame's RPU is rewritten with
+libdovi, and the MP4 gets a profile 8.1 `dvvC` record (HDR10-compatible). Windows then applies Dolby Vision.
+- With a minimal enhancement layer (MEL, most discs) nothing visible is lost. With a full one (FEL) its extra detail
+  is lost, but Windows would not have shown it anyway. The status line shows e.g. "Dolby Vision profile 7 (MEL) → 8.1".
+- Tested with a 60 s profile 7 MEL sample (4K, TrueHD Atmos): the video stream is byte-identical to dovi_tool's
+  conversion, and Windows reports Dolby Vision active. Profile 7 in MP4 files is not converted.
+- `DVPLAYER_DV_P7=keep` turns the conversion off.
+
 ## Audio conversion
 Windows has no DTS or TrueHD decoder (it only has "IEC-61937 converters" that pass the bitstream to an AV receiver
 over HDMI / S/PDIF). DV Player checks this on each PC: it asks Media Foundation for a decoder that turns the format
@@ -85,11 +99,14 @@ into PCM, and logs the answer. In a remuxed MKV such tracks are converted with F
   audio and subtitle tracks; the choice is saved in `%LOCALAPPDATA%\DVPlayer\settings.txt`.
 - Windows reads every audio track's data while playing (its reads span all tracks of a fragment), so every
   converted track is converted, not just the one playing. That costs a little CPU per track.
+- Matroska timestamps are only rounded to the millisecond, and on Blu-ray rips they wobble by about a TrueHD frame,
+  so each fragment is lined up with the audio decoded for the fragment before it (they overlap), not just by its
+  timestamps; fragments then join seamlessly. A real gap in the audio stays silent.
 - Converted tracks are labelled in the audio list, e.g. "TrueHD → FLAC". Atmos and DTS:X height/object information is
   lost (decoding keeps the 7.1 / 5.1 bed). Lossy conversion (AAC / AC-3) needs 32, 44.1 or 48 kHz audio; other rates
   are only converted to FLAC.
 - Tested with DTS and TrueHD made by FFmpeg's encoders: TrueHD → FLAC is bit-identical to FFmpeg's own decoding
-  over the whole file; AAC and AC-3 match FFmpeg's continuous encoding with no glitches where clusters join.
+  over the whole file, also for the 8-channel Atmos track of a real Blu-ray sample; AAC and AC-3 match FFmpeg's continuous encoding with no glitches where clusters join.
   DTS-HD MA could not be tested (no encoder is freely available).
 - `DVPLAYER_CONVERT=flac|aac|ac3` sets the format for `--remux`; `DVPLAYER_TRACE_READS=1` logs which tracks Windows
   reads.
@@ -122,7 +139,7 @@ into PCM, and logs the answer. In a remuxed MKV such tracks are converted with F
 - Other audio codecs Windows can't decode show as "(unsupported)".
 
 ## Licence
-DV Player is MIT-licensed. The FFmpeg DLLs that `get-ffmpeg.cmd` downloads are separate libraries under the
+DV Player is MIT-licensed. libdovi (`dovi\dovi.dll`) is MIT-licensed too (licence in `dovi\LICENSE.txt`). The FFmpeg DLLs that `get-ffmpeg.cmd` downloads are separate libraries under the
 LGPL (version 3 for this build; the licence is copied to `ffmpeg\LICENSE.txt`), loaded at run time and replaceable
 by any compatible FFmpeg 8.1 build. DTS and Dolby hold patents on their formats; check what applies before
 distributing builds that include the FFmpeg DLLs.

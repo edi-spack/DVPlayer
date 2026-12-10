@@ -220,6 +220,7 @@ internal sealed unsafe class AudioConverter : IDisposable
         public readonly long Start, End;
         public readonly byte[][] Planes;
         public readonly int BytesPerSample; // per plane, per sample
+        public readonly int SampleSize;     // one channel's sample
         public readonly bool Planar;
 
         public Window(long start, long end, AVSampleFormat format, int channels)
@@ -228,6 +229,7 @@ internal sealed unsafe class AudioConverter : IDisposable
             Planar = ffmpeg.av_sample_fmt_is_planar(format) != 0;
             int size = ffmpeg.av_get_bytes_per_sample(format);
             BytesPerSample = Planar ? size : size * channels;
+            SampleSize = size;
             Planes = new byte[Planar ? channels : 1][];
             for (int p = 0; p < Planes.Length; p++) Planes[p] = new byte[(end - start) * BytesPerSample];
         }
@@ -269,31 +271,136 @@ internal sealed unsafe class AudioConverter : IDisposable
         }
         if (window == null || chain == null || blocks.Count == 0) return blocks;
 
-        // Where the chain starts on the grid: its blocks' timestamps say roughly where (they are rounded to whole
-        // timestamp units); the block size and the track's own offset say exactly.
-        double estimate = EstimateOffset(blocks);
-        double snapped = _offset + Math.Round((estimate - _offset) / _unit) * _unit;
-        long position = (long)Math.Round(snapped);
+        // Where each run of the chain goes on the grid: its blocks' timestamps say roughly where (they are rounded to
+        // whole timestamp units, and wobble: by about a TrueHD frame on Blu-ray rips), the block size and the track's
+        // own offset say where exactly, give or take whole blocks. Those blocks are settled by matching the chain
+        // against the audio decoded for the neighbouring fragment, which overlaps it, so fragments built one after
+        // the other join seamlessly. Where the timestamps jump (a gap in the audio), a new run starts and the gap
+        // stays silent.
+        var runs = Runs(blocks);
+        if (!_shifts.TryGetValue(window.Start, out long shift))
+        {
+            shift = MatchNeighbour(chain, Snap(runs[0].Offset), window);
+            _shifts[window.Start] = shift; // a fragment built again must come out the same
+        }
+        var placed = new List<(long Position, byte[][] Piece)>(chain.Count);
+        int run = 0;
+        long chainPosition = 0;
         foreach (var piece in chain)
         {
+            while (run + 1 < runs.Count && chainPosition >= runs[run + 1].Chain) run++;
+            long position = chainPosition + Snap(runs[run].Offset) + shift;
+            placed.Add((position, piece));
             int n = piece[0].Length / window.BytesPerSample;
             long from = Math.Max(position, window.Start), to = Math.Min(position + n, window.End);
             if (to > from)
                 for (int p = 0; p < window.Planes.Length; p++)
                     Array.Copy(piece[p], (from - position) * window.BytesPerSample, window.Planes[p],
                                (from - window.Start) * window.BytesPerSample, (to - from) * window.BytesPerSample);
-            position += n;
+            chainPosition += n;
         }
+        Remember(placed, window);
         return blocks;
     }
 
-    /// <summary>Average of (block position from its timestamp) - (block position in the chain).</summary>
-    private double EstimateOffset(List<Block> blocks)
+    /// <summary>
+    /// Splits the chain where the blocks' timestamps jump: each run has the chain position of its first block and
+    /// the average of (block position from its timestamp) - (block position in the chain) over its blocks.
+    /// </summary>
+    private List<(long Chain, double Offset, int Count)> Runs(List<Block> blocks)
     {
+        double threshold = GapThreshold;
+        var runs = new List<(long Chain, double Offset, int Count)>();
         double sum = 0;
-        foreach (var b in blocks) sum += SampleAt(b.Timestamp) - b.Chain;
-        return sum / blocks.Count;
+        int count = 0;
+        long start = 0;
+        foreach (var b in blocks)
+        {
+            double d = SampleAt(b.Timestamp) - b.Chain;
+            if (count > 0 && Math.Abs(d - sum / count) > threshold)
+            {
+                runs.Add((start, sum / count, count));
+                sum = 0; count = 0;
+            }
+            if (count == 0) start = b.Chain;
+            sum += d; count++;
+        }
+        runs.Add((start, sum / count, count));
+        runs[0] = (0, runs[0].Offset, runs[0].Count); // samples decoded before the first block belong to the first run
+        return runs;
     }
+
+    /// <summary>Timestamp rounding and jitter move blocks by about a millisecond; a gap is well beyond that.</summary>
+    private double GapThreshold => Math.Max(2 * _unit, 0.004 * SampleRate);
+
+    private long Snap(double estimate) => (long)Math.Round(_offset + Math.Round((estimate - _offset) / _unit) * _unit);
+
+    // Channel 0 of recently placed chains (sample position -> value bits), to line up the next fragment's chain.
+    private readonly List<(long Start, long[] Values)> _recent = new();
+    private readonly Dictionary<long, long> _shifts = new(); // window start -> blocks moved by matching (samples)
+    private const int MatchSkip = 4800;                    // decoders settle within this many samples of a restart
+
+    /// <summary>
+    /// Of the positions a few blocks either side of where the timestamps put the chain, the one where it agrees with
+    /// the audio placed for an overlapping fragment; 0 (the timestamps' choice) when there is none or it is silence.
+    /// </summary>
+    private long MatchNeighbour(List<byte[][]> chain, long position, Window window)
+    {
+        var values = Channel0(chain, window);
+        int? best = null;
+        foreach (var (start, recent) in _recent)
+            for (int n = -3; n <= 3; n++)
+            {
+                long at = position + n * (long)_unit;
+                // compare where both chains are past their decoder warm-up
+                long from = Math.Max(at + MatchSkip, start + MatchSkip), to = Math.Min(at + values.Length, start + recent.Length);
+                if (to - from < 256) continue;
+                bool equal = true, silent = true;
+                for (long x = from; x < to && equal; x++)
+                {
+                    long a = values[x - at];
+                    equal = a == recent[x - start];
+                    silent &= a == 0;
+                }
+                if (equal && !silent && (best == null || Math.Abs(n) < Math.Abs(best.Value))) best = n;
+            }
+        return (best ?? 0) * (long)_unit;
+    }
+
+    private void Remember(List<(long Position, byte[][] Piece)> placed, Window window)
+    {
+        if (placed.Count == 0) return;
+        // the last continuous stretch: the part the next fragment overlaps
+        int first = placed.Count - 1;
+        while (first > 0 && placed[first - 1].Position + placed[first - 1].Piece[0].Length / window.BytesPerSample == placed[first].Position) first--;
+        long start = placed[first].Position;
+        var values = Channel0(placed.Skip(first).Select(p => p.Piece).ToList(), window);
+        _recent.Add((start, values));
+        if (_recent.Count > 4) _recent.RemoveAt(0);
+    }
+
+    /// <summary>Channel 0 of the decoded pieces, one value per sample (its bytes, so comparisons are exact).</summary>
+    private static long[] Channel0(List<byte[][]> pieces, Window window)
+    {
+        int size = window.SampleSize;
+        long total = pieces.Sum(p => (long)(p[0].Length / window.BytesPerSample));
+        var values = new long[total];
+        long i = 0;
+        foreach (var piece in pieces)
+        {
+            var plane = piece[0];
+            for (int at = 0; at + window.BytesPerSample <= plane.Length; at += window.BytesPerSample)
+            {
+                long v = 0;
+                for (int b = 0; b < size; b++) v |= (long)plane[at + b] << (8 * b);
+                values[i++] = v;
+            }
+        }
+        return values;
+    }
+
+    /// <summary>The track's offset: that of the longest run in its first frames.</summary>
+    private double EstimateOffset(List<Block> blocks) => Runs(blocks).MaxBy(r => r.Count).Offset;
 
     /// <summary>Converts a decoded frame to the encoder's format and layout (same sample rate, no delay).</summary>
     private byte[][] ConvertFrame(AVFrame* frame)

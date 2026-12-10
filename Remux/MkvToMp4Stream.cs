@@ -35,6 +35,10 @@ internal sealed class MkvToMp4Stream : Stream
         public double FrameTicks;        // duration of one frame (0 = unknown)
         public AudioConverter? Converter; // audio Windows can't decode, converted by FFmpeg
         public int Channels, SampleRate;  // set for converted tracks (otherwise the Matroska values)
+        public byte[]? DvConfig;         // the Dolby Vision record written to the MP4 (the Matroska one unless converted)
+        public uint DvConfigType;
+        public bool DvProfile7To81;      // frames are rewritten by DolbyVisionConverter
+        public int NalLengthSize = 4;
     }
 
     private readonly MkvFile _mkv;
@@ -71,6 +75,9 @@ internal sealed class MkvToMp4Stream : Stream
     public IReadOnlyDictionary<ulong, string> ConversionLabels { get; private set; } = new Dictionary<ulong, string>();
 
     public AudioTarget ConversionTarget { get; }
+
+    /// <summary>E.g. "profile 7 (MEL) → 8.1" when the Dolby Vision metadata is converted, otherwise null.</summary>
+    public string? DolbyVisionConversion { get; private set; }
 
     /// <summary>The Matroska track number of each audio track, in the order Windows lists them.</summary>
     public IReadOnlyList<ulong> AudioTrackNumbers => _tracks.Where(t => !t.IsVideo).Select(t => t.Mkv.Number).ToList();
@@ -139,6 +146,13 @@ internal sealed class MkvToMp4Stream : Stream
             }
         }
         if (!_tracks.Any(t => t.IsVideo)) throw new NotSupportedException("no HEVC or AVC video track");
+        if (_tracks[0].DvProfile7To81)
+        {
+            string? el = null;
+            foreach (var f in FramesOf(0))
+                if (f.Track == _tracks[0].Mkv.Number && (el = DolbyVisionConverter.EnhancementLayerType(f.Buffer, f.Offset, f.Length, _tracks[0].NalLengthSize)) != null) break;
+            DolbyVisionConversion = $"profile 7{(el != null ? $" ({el})" : "")} → 8.1";
+        }
 
         ReadFirstFrames(skipped);
         _tracks.RemoveAll(t => !t.IsVideo && t.Converter == null && t.Entry is "ac-3" or "ec-3" && t.Config == null);
@@ -183,8 +197,9 @@ internal sealed class MkvToMp4Stream : Stream
         _tail = tail.ToArray();
 
         var video0 = _tracks[0];
-        string dv = video0.Mkv.DvConfig != null
-            ? $", Dolby Vision profile {video0.Mkv.DvConfig[2] >> 1} ({FourCC(video0.Mkv.DvConfigType)})"
+        string dv = video0.DvConfig != null
+            ? $", Dolby Vision profile {video0.DvConfig[2] >> 1} ({FourCC(video0.DvConfigType)})" +
+              (DolbyVisionConversion != null ? $", converted from {DolbyVisionConversion}" : "")
             : "";
         Description = $"{video0.Entry}{dv}, {_tracks.Count - 1} audio, {subtitles.Count} text subtitle track(s)" +
                       (ConvertedTracks.Count > 0 ? $"; converted: {string.Join("; ", ConvertedTracks)}" : "");
@@ -198,10 +213,22 @@ internal sealed class MkvToMp4Stream : Stream
     {
         if (t.CodecPrivate == null || t.CodecPrivate.Length < 7) return null;
         string entry;
+        byte[]? dvConfig = t.DvConfig;
+        uint dvType = t.DvConfigType;
+        bool p7 = false;
         if (t.CodecId == "V_MPEGH/ISO/HEVC")
         {
             entry = "hvc1";
-            if (t.DvConfig is { Length: >= 5 } dv)
+            // Profile 7 (dual layer): Windows can't compose the enhancement layer and would show only the HDR10 base
+            // layer; converted to 8.1 it gets Dolby Vision. DVPLAYER_DV_P7=keep leaves it alone.
+            if (t.DvConfig is { Length: >= 5 } p && p[2] >> 1 == 7
+                && Environment.GetEnvironmentVariable("DVPLAYER_DV_P7") != "keep" && DolbyVisionConverter.Available)
+            {
+                dvConfig = DolbyVisionConverter.Profile81Config(p);
+                dvType = 0x64767643; // dvvC: profile 8
+                p7 = true;
+            }
+            if (dvConfig is { Length: >= 5 } dv)
             {
                 int profile = dv[2] >> 1, compat = dv[4] >> 4;
                 // No HDR10/SDR-compatible base layer (profile 5): the track is only decodable as Dolby Vision.
@@ -218,6 +245,11 @@ internal sealed class MkvToMp4Stream : Stream
             Mkv = t,
             IsVideo = true,
             Entry = entry,
+            DvConfig = dvConfig,
+            DvConfigType = dvType,
+            DvProfile7To81 = p7,
+            NalLengthSize = t.CodecId == "V_MPEGH/ISO/HEVC" && t.CodecPrivate.Length > 21 ? (t.CodecPrivate[21] & 3) + 1
+                          : t.CodecPrivate.Length > 4 ? (t.CodecPrivate[4] & 3) + 1 : 4,
             FrameTicks = t.DefaultDurationNs > 0 ? t.DefaultDurationNs * (double)_timescale / 1e9 : 0,
         };
     }
@@ -481,7 +513,7 @@ internal sealed class MkvToMp4Stream : Stream
         w.Zeros(32);                    // compressorname
         w.U16(0x18); w.U16(0xFFFF);
         w.Box(m.CodecId == "V_MPEG4/ISO/AVC" ? "avcC" : "hvcC", () => w.Bytes(m.CodecPrivate));
-        if (m.DvConfig != null) w.Box(FourCC(m.DvConfigType), () => w.Bytes(m.DvConfig));
+        if (t.DvConfig != null) w.Box(FourCC(t.DvConfigType), () => w.Bytes(t.DvConfig));
         if (m.Primaries != null || m.Transfer != null || m.Matrix != null)
         {
             w.Box("colr", () =>
@@ -730,6 +762,15 @@ internal sealed class MkvToMp4Stream : Stream
             run.Durations = durations;
             runs[t.Mkv.Number] = run;
         }
+
+        foreach (var run in runs.Values)
+            if (run.Track.DvProfile7To81)
+                for (int i = 0; i < run.Frames.Count; i++)
+                {
+                    var f = run.Frames[i];
+                    if (DolbyVisionConverter.ConvertFrame(f.Buffer, f.Offset, f.Length, run.Track.NalLengthSize) is { } data)
+                        run.Frames[i] = f with { Buffer = data, Offset = 0, Length = data.Length };
+                }
 
         var ordered = runs.Values.OrderBy(r => r.Track.Id).ToList();
         if (ordered.Count == 0) return new Fragment(new(), slotSize);
