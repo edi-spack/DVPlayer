@@ -1064,11 +1064,16 @@ public sealed partial class MainWindow : Window
     {
         if (visible == !_cursorHidden) return;
         _cursorHidden = !visible;
+        int count = 0;
         for (int i = 0; i < 16; i++)
         {
-            int count = NativeMethods.ShowCursor(visible);
+            count = NativeMethods.ShowCursor(visible);
             if (visible ? count >= 0 : count < 0) break;
         }
+        // The counter only decides what Windows draws the next time it sets the pointer (when the mouse moves);
+        // take it off the screen now.
+        if (!visible) NativeMethods.SetCursor(IntPtr.Zero);
+        AppLog.Write($"pointer {(visible ? "shown" : "hidden")} (counter {count})");
     }
 
     private bool PointerOverWindow(NativeMethods.POINT p)
@@ -1640,6 +1645,7 @@ internal static partial class NativeMethods
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr SetCursor(IntPtr cursor);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
     [DllImport("user32.dll")] public static extern int ShowCursor(bool show);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
