@@ -33,7 +33,7 @@ FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi
 | Subtitle offset (+ = later) | the number box and its ▲ / ▼ buttons | `[` / `]` (±0.1 s) |
 | Volume | slider | Up / Down |
 | Fullscreen | fullscreen button or double-click video | F / F11, Esc to leave |
-| Window buttons in fullscreen (exit full screen, minimize, restore down, close) | move the pointer to the top edge of the screen | |
+| Window buttons in fullscreen (minimize, exit full screen in place of maximize, close) | move the pointer to the top edge of the screen | |
 | Open file | "Open…", drag & drop | Ctrl+O |
 | File, transformation and playback details | ⓘ button | I |
 

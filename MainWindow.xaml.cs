@@ -1077,14 +1077,6 @@ public sealed partial class MainWindow : Window
         NativeMethods.ShowWindow(_hwnd, 6); // SW_MINIMIZE; restoring it from the taskbar returns to fullscreen
     }
 
-    /// <summary>Leaves fullscreen to a normal (not maximized) window.</summary>
-    private void OnRestoreClick(object sender, RoutedEventArgs e)
-    {
-        if (_fullscreen) ToggleFullscreen();
-        if (_windowedPresenter.State == OverlappedPresenterState.Maximized) _windowedPresenter.Restore();
-        FocusVideo();
-    }
-
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 
     // ------------------------------------------------------------------ HDR display

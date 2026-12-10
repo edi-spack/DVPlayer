@@ -101,22 +101,16 @@
                        Text="DV Player" />
             <StackPanel Grid.Column="1" Orientation="Horizontal">
                 <Button Style="{StaticResource CaptionButton}"
-                        Click="OnFullscreenClick"
-                        AutomationProperties.Name="Exit full screen"
-                        ToolTipService.ToolTip="Exit full screen (Esc)">
-                    <FontIcon Glyph="&#xE73F;" FontSize="14" />
-                </Button>
-                <Button Style="{StaticResource CaptionButton}"
                         Click="OnMinimizeClick"
                         AutomationProperties.Name="Minimize"
                         ToolTipService.ToolTip="Minimize">
                     <FontIcon Glyph="&#xE921;" FontSize="10" />
                 </Button>
                 <Button Style="{StaticResource CaptionButton}"
-                        Click="OnRestoreClick"
-                        AutomationProperties.Name="Restore down"
-                        ToolTipService.ToolTip="Restore down">
-                    <FontIcon Glyph="&#xE923;" FontSize="10" />
+                        Click="OnFullscreenClick"
+                        AutomationProperties.Name="Exit full screen"
+                        ToolTipService.ToolTip="Exit full screen (Esc)">
+                    <FontIcon Glyph="&#xE73F;" FontSize="12" />
                 </Button>
                 <Button Style="{StaticResource CaptionButton}"
                         Click="OnCloseClick"
