@@ -504,23 +504,21 @@ internal sealed class MkvToMp4Stream : Stream
 
     private sealed class Fragment
     {
-        private readonly byte[] _header;                 // moof + mdat header
-        private readonly List<(byte[] Buf, int Off, int Len)> _segments;
+        private readonly List<(byte[] Buf, int Off, int Len)> _segments; // moof and mdat headers and frame data
         private readonly long[] _segmentStart;
         private readonly long _payload;
         private readonly byte[] _free;                   // header of the padding box
         private readonly long _slotSize;
 
-        public Fragment(byte[] header, List<(byte[] Buf, int Off, int Len)> segments, long slotSize)
+        public Fragment(List<(byte[] Buf, int Off, int Len)> segments, long slotSize)
         {
-            _header = header;
             _segments = segments;
             _segmentStart = new long[segments.Count];
             long p = 0;
             for (int i = 0; i < segments.Count; i++) { _segmentStart[i] = p; p += segments[i].Len; }
             _payload = p;
             _slotSize = slotSize;
-            long rest = slotSize - header.Length - p;
+            long rest = slotSize - p;
             if (rest < 0 || (rest > 0 && rest < 16)) throw new IOException("a remuxed fragment does not fit its slot");
             var w = new BoxWriter();
             if (rest > 0)
@@ -535,17 +533,12 @@ internal sealed class MkvToMp4Stream : Stream
         {
             if (offset >= _slotSize) return 0;
             if (dest.Length > _slotSize - offset) dest = dest[..(int)(_slotSize - offset)];
-            if (offset < _header.Length)
-            {
-                int n = (int)Math.Min(dest.Length, _header.Length - offset);
-                _header.AsSpan((int)offset, n).CopyTo(dest);
-                return n;
-            }
-            long p = offset - _header.Length;
+            long p = offset;
             if (p < _payload)
             {
                 int i = Array.BinarySearch(_segmentStart, p);
                 if (i < 0) i = ~i - 1;
+                while (p - _segmentStart[i] >= _segments[i].Len) i++; // equal starts: skip empty segments
                 var s = _segments[i];
                 int within = (int)(p - _segmentStart[i]);
                 int n = Math.Min(dest.Length, s.Len - within);
@@ -603,20 +596,21 @@ internal sealed class MkvToMp4Stream : Stream
             run.Frames.Add(f);
         }
         var ordered = runs.Values.OrderBy(r => r.Track.Id).ToList();
-        if (ordered.Count == 0) return new Fragment(Array.Empty<byte>(), new(), slotSize);
+        if (ordered.Count == 0) return new Fragment(new(), slotSize);
         foreach (var run in ordered) ComputeTiming(run);
 
-        var w = new BoxWriter();
-        var dataOffsetAt = new long[ordered.Count];
-        long moofStart = w.Position;
-        w.Box("moof", () =>
+        // One moof + mdat per track. With all tracks in one moof, Windows deadlocks when it seeks in a fragmented MP4
+        // that has audio and Dolby Vision video (ffmpeg's fragmented files do the same; separate_moof files do not).
+        var segments = new List<(byte[] Buf, int Off, int Len)>();
+        for (int r = 0; r < ordered.Count; r++)
         {
-            w.FullBox("mfhd", 0, 0, () => w.U32(index + 1));
-            for (int r = 0; r < ordered.Count; r++)
+            var run = ordered[r];
+            bool video = run.Track.IsVideo;
+            var w = new BoxWriter();
+            long dataOffsetAt = 0;
+            w.Box("moof", () =>
             {
-                var run = ordered[r];
-                bool video = run.Track.IsVideo;
-                int rr = r;
+                w.FullBox("mfhd", 0, 0, () => w.U32((uint)(index * ordered.Count + r + 1)));
                 w.Box("traf", () =>
                 {
                     // default-base-is-moof; audio samples are all sync samples
@@ -630,7 +624,7 @@ internal sealed class MkvToMp4Stream : Stream
                     w.FullBox("trun", (byte)(video ? 1 : 0), video ? 0xF01u : 0x301u, () =>
                     {
                         w.U32(run.Frames.Count);
-                        dataOffsetAt[rr] = w.Position;
+                        dataOffsetAt = w.Position;
                         w.I32(0);
                         for (int i = 0; i < run.Frames.Count; i++)
                         {
@@ -644,26 +638,18 @@ internal sealed class MkvToMp4Stream : Stream
                         }
                     });
                 });
-            }
-        });
-        long moofSize = w.Position - moofStart;
-        long payload = ordered.Sum(r => r.Frames.Sum(f => (long)f.Length));
-        bool large = payload + 8 > uint.MaxValue;
-        long mdatHeader = large ? 16 : 8;
-        long before = 0;
-        for (int r = 0; r < ordered.Count; r++)
-        {
-            w.Patch32(dataOffsetAt[r], (uint)(moofSize + mdatHeader + before));
-            before += ordered[r].Frames.Sum(f => (long)f.Length);
+            });
+            long moofSize = w.Position;
+            long payload = run.Frames.Sum(f => (long)f.Length);
+            bool large = payload + 8 > uint.MaxValue;
+            w.Patch32(dataOffsetAt, (uint)(moofSize + (large ? 16 : 8)));
+            if (large) { w.U32(1); w.FourCC("mdat"); w.U64(payload + 16); }
+            else { w.U32((uint)(payload + 8)); w.FourCC("mdat"); }
+            var header = w.ToArray();
+            segments.Add((header, 0, header.Length));
+            foreach (var f in run.Frames) segments.Add((f.Buffer, f.Offset, f.Length));
         }
-        if (large) { w.U32(1); w.FourCC("mdat"); w.U64(payload + 16); }
-        else { w.U32((uint)(payload + 8)); w.FourCC("mdat"); }
-
-        var segments = new List<(byte[] Buf, int Off, int Len)>();
-        foreach (var run in ordered)
-            foreach (var f in run.Frames)
-                segments.Add((f.Buffer, f.Offset, f.Length));
-        return new Fragment(w.ToArray(), segments, slotSize);
+        return new Fragment(segments, slotSize);
     }
 
     /// <summary>

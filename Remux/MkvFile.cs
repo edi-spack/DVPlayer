@@ -142,7 +142,23 @@ internal sealed class MkvFile : IDisposable
             pos = dataStart + size;
         }
         if (Clusters.Count == 0) throw new InvalidDataException("no clusters");
-        if (Duration <= 0) Duration = Clusters[^1].Timestamp;
+        // A cluster lasts seconds, so a duration far past the last one is wrong (seen in files with broken
+        // subtitle durations); then the end of the last cluster's last audio or video frame is used.
+        double slack = 30e9 / TimestampScale;
+        if (Duration <= 0 || Duration > Clusters[^1].Timestamp + slack)
+        {
+            Duration = Clusters[^1].Timestamp;
+            try
+            {
+                foreach (var f in ReadFrames(Clusters.Count - 1))
+                    if (Tracks.Find(t => t.Number == f.Track) is { Type: MkvTrack.Video or MkvTrack.Audio } track)
+                    {
+                        double frame = f.Duration > 0 ? f.Duration : track.DefaultDurationNs / (double)TimestampScale;
+                        Duration = Math.Max(Duration, f.Timestamp + frame);
+                    }
+            }
+            catch (Exception) { } // keep the cluster start
+        }
     }
 
     private long ReadClusterTimestamp(long dataStart, long size)

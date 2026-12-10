@@ -57,7 +57,10 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
 - Left out: DTS and TrueHD (Windows has no decoder for them), Opus (Windows decodes it, but its MP4 reader refuses
   Opus in MP4) and Vorbis (no common MP4 mapping). If the MKV can't be remuxed (no HEVC/AVC video, clusters of
   unknown size, encrypted), it is played directly as before. Set `DVPLAYER_REMUX=0` to always play MKV files directly.
-- FLAC: Windows accepted 16-bit FLAC in MP4 in testing; a 24-bit FLAC track was listed as unsupported.
+- FLAC: Windows decodes FLAC from the remuxed MP4 (16 and 24 bit tested), but lists the track as "(unsupported)"; it
+  does the same for FLAC in MP4 files made by other tools.
+- Each MKV cluster becomes one `moof` + `mdat` pair per track. With all tracks in one `moof`, Windows deadlocks when
+  it seeks in a fragmented MP4 with audio and Dolby Vision video (files fragmented by ffmpeg do the same).
 - Opening a very large MKV from a hard disk takes a little longer than before, because of the cluster index.
 - Diagnostics: `DVPlayer.exe --remux input.mkv output.mp4` writes the virtual MP4 to a file (result in
   `output.mp4.log`); `DVPlayer.exe --mf-transcode input.mkv output.mp4` lets Windows' media pipeline read it and
