@@ -27,7 +27,7 @@ namespace DVPlayer;
 
 public sealed partial class MainWindow : Window
 {
-    private static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts" };
+    internal static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts" };
     private static readonly TimeSpan SkipStep = TimeSpan.FromSeconds(10);
 
     private readonly MediaPlayer _player;

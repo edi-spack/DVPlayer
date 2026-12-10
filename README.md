@@ -8,12 +8,25 @@ Windows' own media pipeline — the same one "Movies & TV" and "Media Player" us
 - Windows 10 2004+ / Windows 11 with an HDR-capable display
 - From the Microsoft Store: **HEVC Video Extensions** and **Dolby Vision Extensions**
   (on some laptops Dolby Vision support comes preinstalled as "Dolby Vision Access")
-- To build: .NET 8 SDK (the Windows App SDK comes from NuGet) (`winget install Microsoft.DotNet.SDK.8`)
+- To build: .NET 10 SDK (the Windows App SDK comes from NuGet) (`winget install Microsoft.DotNet.SDK.10`)
 
 ## Build
-Double-click `build.cmd` (or run `get-ffmpeg.cmd` and `get-libdovi.cmd`, then `dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained false -o publish`).
-The player is `publish\DVPlayer.exe`; keep the whole `publish` folder together (it holds the Windows App SDK runtime,
-the app's UI resources and the `ffmpeg` and `dovi` folders). You can set it as "Open with" for .mkv/.mp4.
+Double-click `build.cmd` (or run `get-ffmpeg.cmd` and `get-libdovi.cmd`, then `dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 -o publish`).
+The player is `publish\DVPlayer.exe`; keep the whole `publish` folder together (it holds the .NET and Windows App SDK
+runtimes, the app's UI resources and the `ffmpeg` and `dovi` folders), so it runs on any Windows PC without installing anything.
+
+## Installer
+`build-installer.cmd` builds the player and packs it with [Velopack](https://velopack.io) (MIT) into
+`releases\DVPlayerApp-win-Setup.exe` (about 120 MB); `releases\DVPlayerApp-win-Portable.zip` is the same without installing.
+Setup installs for the current user, without an admin prompt, into `%LocalAppData%\DVPlayerApp`, adds Start menu and
+desktop shortcuts, and adds DV Player to "Open with" and to Settings > Apps > Default apps for .mkv, .mp4, .m4v, .mov,
+.ts and .m2ts (it never makes itself the default player). Uninstall it from Settings > Apps; that removes those entries
+too. The settings in `%LocalAppData%\DVPlayer` stay. The installer isn't signed, so Windows SmartScreen asks once:
+*More info* > *Run anyway*.
+
+For a new version, raise `<Version>` in `DVPlayer.csproj` and run `build-installer.cmd` again, keeping the `releases`
+folder: Velopack then also makes a small delta package. The player doesn't check for updates yet; Velopack's
+`UpdateManager` can do that once the `releases` folder is hosted somewhere (GitHub Releases or any web folder).
 
 `get-ffmpeg.cmd` downloads FFmpeg 8.1 (LGPL build from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds))
 once into `ffmpeg\` and keeps `avcodec-62.dll`, `avutil-60.dll`, `swresample-6.dll` (about 95 MB) and FFmpeg's

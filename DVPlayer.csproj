@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows10.0.22621.0</TargetFramework>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <RootNamespace>DVPlayer</RootNamespace>
@@ -16,10 +16,15 @@
     <!-- Unpackaged desktop app; the Windows App SDK runtime ships next to the exe. -->
     <WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <!-- The .NET runtime ships next to the exe too, so nothing has to be installed first. -->
+    <SelfContained>true</SelfContained>
+    <!-- Program.cs has its own Main, so Velopack runs before WinUI starts. -->
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <EnableMsixTooling>true</EnableMsixTooling> <!-- generates DVPlayer.pri, needed by unpackaged WinUI apps -->
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Version>2.0.0</Version>
     <Product>DV Player</Product>
@@ -42,8 +47,23 @@
     <None Include="dovi\dovi.dll;dovi\LICENSE.txt" Link="dovi\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <!-- The Windows App SDK runtime also carries its AI and widget files (about 45 MB); the player never loads them. -->
+  <Target Name="LeaveOutUnusedWindowsAppSDKFiles" BeforeTargets="AddMicrosoftWindowsAppSDKPayloadFilesFromMsix" DependsOnTargets="ExtractMicrosoftWindowsAppSDKMsixFiles">
+    <PropertyGroup>
+      <_Msix>$(MicrosoftWindowsAppSDKMsixContent)\**\</_Msix>
+    </PropertyGroup>
+    <ItemGroup>
+      <MicrosoftWindowsAppSDKFilesExcluded Include="$(_Msix)onnxruntime*.dll;$(_Msix)DirectML.dll;$(_Msix)NPUDetect.dll;$(_Msix)workloads*.json;$(_Msix)Microsoft.Windows.AI.*;$(_Msix)Microsoft.Windows.Workloads*;$(_Msix)Microsoft.Windows.Private.Workloads*;$(_Msix)Microsoft.Windows.Widgets.*;$(_Msix)Microsoft.Windows.*Vision*;$(_Msix)Microsoft.Windows.SemanticSearch.*" />
+    </ItemGroup>
+  </Target>
+
   <ItemGroup>
     <PackageReference Include="FFmpeg.AutoGen" Version="8.1.0" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+    <!-- Only the Windows App SDK parts the player uses; the full package also brings its AI, machine-learning and widget libraries. -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="1.8.25122902" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="1.8.260921001" />
+    <!-- Installer, uninstaller and (later) updates; build-installer.cmd makes Setup.exe. -->
+    <PackageReference Include="Velopack" Version="1.2.161" />
   </ItemGroup>
 </Project>
