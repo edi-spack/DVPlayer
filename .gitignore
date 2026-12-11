@@ -3,6 +3,5 @@ obj/
 publish/
 .vs/
 *.user
-ffmpeg/
-dovi/
 releases/
+.native-cache/

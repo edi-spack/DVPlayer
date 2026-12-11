@@ -1,0 +1,65 @@
+# Builds DV Player and its Velopack installer on every push and pull request; the installer is kept as the run's
+# artifact for 14 days. Pushing a tag v<version> that matches <Version> in DVPlayer.csproj also publishes the
+# installer as a GitHub release, from which installed players update themselves (Updates.cs). Velopack adds a delta
+# package against the previous release, so updates download only what changed.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # to create the release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      # FFmpeg and libdovi (NativeDeps.targets); the build checks their SHA-256 either way.
+      - uses: actions/cache@v6
+        with:
+          path: .native-cache
+          key: native-${{ hashFiles('NativeDeps.targets') }}
+
+      - name: Read the version
+        id: version
+        run: |
+          $version = dotnet msbuild DVPlayer.csproj -getProperty:Version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            echo "::error::Tag $env:GITHUB_REF_NAME doesn't match <Version>$version</Version> in DVPlayer.csproj"
+            exit 1
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Build
+        run: dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 -o publish
+
+      - name: Get vpk
+        run: dotnet tool restore
+
+      - name: Get the previous release, for the delta package
+        if: github.ref_type == 'tag'
+        run: dotnet vpk download github --repoUrl "${{ github.server_url }}/${{ github.repository }}" --token "${{ github.token }}" --outputDir releases
+
+      # The same as build-installer.cmd.
+      - name: Pack the installer
+        run: dotnet vpk pack --runtime win-x64 --packId DVPlayerApp --packTitle "DV Player" --packVersion "${{ steps.version.outputs.version }}" --packDir publish --mainExe DVPlayer.exe --icon Assets\DVPlayer.ico --outputDir releases
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: DVPlayer-${{ steps.version.outputs.version }}-Setup
+          path: releases/DVPlayerApp-win-Setup.exe
+          retention-days: 14
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        run: dotnet vpk upload github --repoUrl "${{ github.server_url }}/${{ github.repository }}" --token "${{ github.token }}" --outputDir releases --publish --releaseName "DV Player ${{ steps.version.outputs.version }}" --tag "${{ github.ref_name }}"

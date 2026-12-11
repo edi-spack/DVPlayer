@@ -11,33 +11,47 @@ Windows' own media pipeline — the same one "Movies & TV" and "Media Player" us
 - To build: .NET 10 SDK (the Windows App SDK comes from NuGet) (`winget install Microsoft.DotNet.SDK.10`)
 
 ## Build
-Double-click `build.cmd` (or run `get-ffmpeg.cmd` and `get-libdovi.cmd`, then `dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 -o publish`).
+One command: `dotnet publish DVPlayer.csproj -c Release -r win-x64 -p:Platform=x64 -o publish`, or double-click
+`build.cmd`, which runs it into an emptied `publish` folder.
 The player is `publish\DVPlayer.exe`; keep the whole `publish` folder together (it holds the .NET and Windows App SDK
 runtimes, the app's UI resources and the `ffmpeg` and `dovi` folders), so it runs on any Windows PC without installing anything.
 
+The build downloads FFmpeg and libdovi itself (`NativeDeps.targets`): each download is checked against the SHA-256
+written there, and the build fails if it doesn't match. They are kept in `.native-cache\`, so later builds don't download
+them again. Both exist for x64 only; an arm64 build leaves them out.
+
 ## Installer
 `build-installer.cmd` builds the player and packs it with [Velopack](https://velopack.io) (MIT) into
-`releases\DVPlayerApp-win-Setup.exe` (79 MB with the small FFmpeg, 118 MB with the full one); `releases\DVPlayerApp-win-Portable.zip` is the same without installing.
+`releases\DVPlayerApp-win-Setup.exe` (79 MB); `releases\DVPlayerApp-win-Portable.zip` is the same without installing.
 Setup installs for the current user, without an admin prompt, into `%LocalAppData%\DVPlayerApp`, adds Start menu and
 desktop shortcuts, and adds DV Player to "Open with" and to Settings > Apps > Default apps for .mkv, .mp4, .m4v, .mov,
 .ts and .m2ts (it never makes itself the default player). Uninstall it from Settings > Apps; that removes those entries
 too. The settings in `%LocalAppData%\DVPlayer` stay. The installer isn't signed, so Windows SmartScreen asks once:
 *More info* > *Run anyway*.
 
-For a new version, raise `<Version>` in `DVPlayer.csproj` and run `build-installer.cmd` again, keeping the `releases`
-folder: Velopack then also makes a small delta package. The player doesn't check for updates yet; Velopack's
-`UpdateManager` can do that once the `releases` folder is hosted somewhere (GitHub Releases or any web folder).
+## Releases and updates
+The Build workflow (`.github/workflows/build.yml`) builds the player and the installer on every push and pull request
+(the installer is the run's artifact). To publish a version:
+1. raise `<Version>` in `DVPlayer.csproj` and push it to `main`;
+2. tag that commit and push the tag: `git tag v2.0.2` and `git push origin v2.0.2` (the tag must be `v` + the version).
 
-`build-ffmpeg.cmd` builds a small FFmpeg 8.1.4 into `ffmpeg\` (2.3 MB instead of about 95 MB, which makes the
-installer 79 MB instead of 118 MB). It contains only what the audio converter uses: the DTS, TrueHD and MLP
-decoders, the FLAC, AAC and AC-3 encoders, and the resampler. It needs Docker Desktop and compiles in a throwaway Linux
-container (`build-ffmpeg.sh`); `ffmpeg\BUILD.txt` records the version and configure options. Without Docker,
-`get-ffmpeg.cmd` (which `build.cmd` calls when `ffmpeg\` is empty) downloads the full FFmpeg 8.1 LGPL build from
-[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) and keeps `avcodec-62.dll`, `avutil-60.dll` and
-`swresample-6.dll`; it works the same. Both builds give bit-identical FLAC and AC-3; AAC differs in its noise-filled
-bands only, at the same quality. `get-libdovi.cmd` downloads libdovi 3.4.0 (`dovi.dll`, 0.5 MB, from
-[quietvoid/dovi_tool](https://github.com/quietvoid/dovi_tool)) into `dovi\`. Neither library is in the repository. Without
-FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi, Dolby Vision profile 7 plays as HDR10.
+The workflow then publishes `DVPlayerApp-win-Setup.exe`, the portable zip and Velopack's update packages (a full one
+and a small delta against the previous release) as the GitHub release `v2.0.2`. An installed player checks the
+releases at startup, downloads a newer version in the background and installs it when it is closed, so the next start
+runs the new version (`Updates.cs`). A copy run from `publish\` never updates; `DVPLAYER_UPDATES=0` turns updates off.
+
+## FFmpeg and libdovi
+FFmpeg is a small 8.1.4 build (2.3 MB instead of about 95 MB, which makes the installer 79 MB instead of 118 MB). It
+contains only what the audio converter uses: the DTS, TrueHD and MLP decoders, the FLAC, AAC and AC-3 encoders, and
+the resampler. `build-ffmpeg.sh` compiles it in a throwaway Linux container; the FFmpeg workflow
+(`.github/workflows/ffmpeg.yml`) runs it when a tag `ffmpeg-<version>` is pushed and publishes the DLLs as that
+release (marked pre-release, so the updater ignores it), from which the build downloads them. `ffmpeg\BUILD.txt`
+records the version and configure options. For a new FFmpeg version: change `VERSION` in `build-ffmpeg.sh`, push a
+tag `ffmpeg-<version>`, then put the new release's URL, SHA-256 (in its release notes) and DLL names into
+`NativeDeps.targets`. libdovi 3.4.0 (`dovi.dll`, 0.5 MB) comes from
+[quietvoid/dovi_tool](https://github.com/quietvoid/dovi_tool)'s release 2.3.4. Neither library is in the repository.
+Without FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi, Dolby Vision profile 7 plays
+as HDR10.
 
 The app icon (`Assets\DVPlayer.ico`) is drawn by `Assets\make-icon.ps1`; run it again after changing the design.
 
@@ -199,7 +213,6 @@ The ⓘ button (or I) opens three columns:
 
 ## Licence
 DV Player is MIT-licensed. libdovi (`dovi\dovi.dll`) is MIT-licensed too (licence in `dovi\LICENSE.txt`). The FFmpeg DLLs are separate libraries under the
-LGPL (version 2.1 or later for the `build-ffmpeg.cmd` build, version 3 for the downloaded one; the licence is copied to
-`ffmpeg\LICENSE.txt`), loaded at run time and replaceable by any compatible FFmpeg 8.1 build. The source code is
+LGPL (version 2.1 or later; the licence is copied to `ffmpeg\LICENSE.txt`), loaded at run time and replaceable by any compatible FFmpeg 8.1 build. The source code is
 FFmpeg's release from https://ffmpeg.org/releases/, built unchanged with the options in `ffmpeg\BUILD.txt`. DTS and Dolby hold patents on their formats; check what applies before
 distributing builds that include the FFmpeg DLLs.

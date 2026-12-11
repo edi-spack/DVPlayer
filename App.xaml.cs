@@ -19,6 +19,7 @@ public partial class App : Application
             Exit();
             return;
         }
+        Updates.CheckInBackground();
         _window = new MainWindow(argv.Length > 1 ? argv[1] : null);
         _window.Activate();
     }
