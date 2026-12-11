@@ -94,8 +94,9 @@ public sealed partial class MainWindow : Window
         // ---- window ----
         double scale = NativeMethods.GetDpiForWindow(_hwnd) / 96.0;
         _windowedPresenter = OverlappedPresenter.Create();
-        _windowedPresenter.PreferredMinimumWidth = (int)(900 * scale);
-        _windowedPresenter.PreferredMinimumHeight = (int)(480 * scale);
+        // Narrow enough to shrink the window a lot, wide enough for the control bar's three groups (about 560 DIPs).
+        _windowedPresenter.PreferredMinimumWidth = (int)(600 * scale);
+        _windowedPresenter.PreferredMinimumHeight = (int)(400 * scale);
         AppWindow.SetPresenter(_windowedPresenter);
         AppWindow.TitleBar.PreferredTheme = TitleBarTheme.Dark; // match the app's dark theme
         string icon = Path.Combine(AppContext.BaseDirectory, "Assets", "DVPlayer.ico");
@@ -133,6 +134,7 @@ public sealed partial class MainWindow : Window
         SeekSlider.ThumbToolTipValueConverter = new TimeConverter();
         SeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => _seekDragging = true), true);
         SeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => _seekDragging = false), true);
+        UpdateVolumeIcons();
         SeekSlider.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) => _seekDragging = false), true);
         UpdateStatusToolTip();
 
@@ -202,6 +204,7 @@ public sealed partial class MainWindow : Window
         foreach (var ext in extensions) picker.FileTypeFilter.Add(ext);
         InitializeWithWindow.Initialize(picker, _hwnd);
         var file = await picker.PickSingleFileAsync();
+        FocusVideo(); // the keyboard focus doesn't come back by itself, and the shortcut keys need it
         return file?.Path;
     }
 
@@ -261,7 +264,7 @@ public sealed partial class MainWindow : Window
             Title = $"{Path.GetFileName(path)} — DV Player";
             StatusText.Text = "Opening…";
             EmptyHint.Visibility = Visibility.Collapsed;
-            SeekSlider.IsEnabled = true;
+            SeekSlider.IsEnabled = BackButton.IsEnabled = ForwardButton.IsEnabled = true;
 
             // Probe the file for a Dolby Vision configuration record in the background.
             _ = Task.Run(() => DolbyVisionProbe.Probe(path)).ContinueWith(t => Ui(() =>
@@ -276,6 +279,7 @@ public sealed partial class MainWindow : Window
             _player.Source = item;
             if (restore?.Playing != false) _player.Play();
             UpdatePlayButton();
+            if (restore == null) UpdateFolderButtons();
         }
         catch (Exception ex)
         {
@@ -340,8 +344,8 @@ public sealed partial class MainWindow : Window
         RefreshAudioTracks();
         RefreshSubtitleTracks();
         if (_restore?.Subtitles is { } subs)
-            foreach (var item in SubsBox.Items)
-                if (item is Choice c && c == subs) { SubsBox.SelectedItem = c; break; }
+            foreach (var item in SubsList.Items)
+                if (item is Choice c && c == subs) { SubsList.SelectedItem = c; break; }
         _restore = null;
         RefreshVideoInfo();
         LayoutSubtitles();
@@ -394,12 +398,11 @@ public sealed partial class MainWindow : Window
         if (_path != null && _remux is { ConvertedTracks.Count: > 0 } && _item != null)
         {
             var session = _player.PlaybackSession;
-            var state = new ReopenState(session.Position, _item.AudioTracks.SelectedIndex, SubsBox.SelectedItem as Choice, Offset,
+            var state = new ReopenState(session.Position, _item.AudioTracks.SelectedIndex, SubsList.SelectedItem as Choice, Offset,
                                         session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening);
             AppLog.Write($"audio conversion format -> {target}; reopening at {state.Position}");
             OpenMedia(_path, state);
         }
-        if (!ConvertBox.IsDropDownOpen) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
     }
 
     private void ShowMediaError(MediaPlayerFailedEventArgs e)
@@ -540,12 +543,12 @@ public sealed partial class MainWindow : Window
     private void ResetTrackLists()
     {
         _updatingUi = true;
-        AudioBox.Items.Clear();
-        AudioBox.Items.Add(new Choice("(none)"));
-        AudioBox.SelectedIndex = 0;
-        SubsBox.Items.Clear();
-        SubsBox.Items.Add(new Choice("Off"));
-        SubsBox.SelectedIndex = 0;
+        AudioList.Items.Clear();
+        AudioList.Items.Add(new Choice("(none)"));
+        AudioList.SelectedIndex = 0;
+        SubsList.Items.Clear();
+        SubsList.Items.Add(new Choice("Off"));
+        SubsList.SelectedIndex = 0;
         _updatingUi = false;
     }
 
@@ -553,7 +556,7 @@ public sealed partial class MainWindow : Window
     {
         if (_item == null) return;
         _updatingUi = true;
-        AudioBox.Items.Clear();
+        AudioList.Items.Clear();
         for (int i = 0; i < _item.AudioTracks.Count; i++)
         {
             var t = _item.AudioTracks[i];
@@ -572,26 +575,25 @@ public sealed partial class MainWindow : Window
                     name += " (no sound: Windows can't decode DTS)"; // reported as supported, but plays silent
             }
             catch { }
-            AudioBox.Items.Add(new Choice(name, Embedded: i));
+            AudioList.Items.Add(new Choice(name, Embedded: i));
             AppLog.Write($"audio {name} decoder={SafeStatus(() => t.SupportInfo.DecoderStatus)}");
         }
-        if (AudioBox.Items.Count == 0) AudioBox.Items.Add(new Choice("(none)"));
-        ConvertBox.Visibility = _remux is { ConvertedTracks.Count: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+        if (AudioList.Items.Count == 0) AudioList.Items.Add(new Choice("(none)"));
+        ConvertPanel.Visibility = _remux is { ConvertedTracks.Count: > 0 } ? Visibility.Visible : Visibility.Collapsed;
         int sel = _item.AudioTracks.SelectedIndex;
-        AudioBox.SelectedIndex = sel >= 0 && sel < AudioBox.Items.Count ? sel : 0;
+        AudioList.SelectedIndex = sel >= 0 && sel < AudioList.Items.Count ? sel : 0;
         _updatingUi = false;
     }
 
     private void OnAudioSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_updatingUi || _item == null) return;
-        if (AudioBox.SelectedItem is Choice { Embedded: >= 0 } c)
+        if (AudioList.SelectedItem is Choice { Embedded: >= 0 } c)
         {
             AppLog.Write($"audio switch to #{c.Embedded + 1} at {_player.PlaybackSession.Position}");
             _item.AudioTracks.SelectedIndex = c.Embedded;
             UpdateStatus();
         }
-        if (!AudioBox.IsDropDownOpen) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
     }
 
     private static string Describe(int index, string? label, string? lang, string? name, string codec)
@@ -608,10 +610,10 @@ public sealed partial class MainWindow : Window
 
     private void RefreshSubtitleTracks()
     {
-        var current = SubsBox.SelectedItem as Choice;
+        var current = SubsList.SelectedItem as Choice;
         _updatingUi = true;
-        SubsBox.Items.Clear();
-        SubsBox.Items.Add(new Choice("Off"));
+        SubsList.Items.Clear();
+        SubsList.Items.Add(new Choice("Off"));
         if (_item != null)
         {
             for (int i = 0; i < _item.TimedMetadataTracks.Count; i++)
@@ -622,28 +624,27 @@ public sealed partial class MainWindow : Window
                     continue;
                 string name = Describe(i, t.Label, t.Language, t.Name, "");
                 if (t.TimedMetadataKind == TimedMetadataKind.ImageSubtitle) name += " (image)";
-                SubsBox.Items.Add(new Choice(name, Embedded: i));
+                SubsList.Items.Add(new Choice(name, Embedded: i));
             }
         }
         if (_remux != null)
             foreach (var t in _remux.SubtitleTracks)
-                SubsBox.Items.Add(new Choice(Describe((int)t.Number - 1, null, t.Language, t.Name, "") + (t.IsImage ? " (image)" : ""), Remuxed: t.Number));
+                SubsList.Items.Add(new Choice(Describe((int)t.Number - 1, null, t.Language, t.Name, "") + (t.IsImage ? " (image)" : ""), Remuxed: t.Number));
         for (int i = 0; i < _externalSubs.Count; i++)
-            SubsBox.Items.Add(new Choice($"File: {_externalSubs[i].Name}{(_externalSubs[i].IsImage ? " (image)" : "")}", External: i));
+            SubsList.Items.Add(new Choice($"File: {_externalSubs[i].Name}{(_externalSubs[i].IsImage ? " (image)" : "")}", External: i));
 
         int restore = 0;
         if (current != null)
-            for (int i = 0; i < SubsBox.Items.Count; i++)
-                if (SubsBox.Items[i] is Choice c && c.Embedded == current.Embedded && c.External == current.External && c.Remuxed == current.Remuxed) restore = i;
-        SubsBox.SelectedIndex = restore;
+            for (int i = 0; i < SubsList.Items.Count; i++)
+                if (SubsList.Items[i] is Choice c && c.Embedded == current.Embedded && c.External == current.External && c.Remuxed == current.Remuxed) restore = i;
+        SubsList.SelectedIndex = restore;
         _updatingUi = false;
     }
 
     private void OnSubtitleSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_updatingUi) return;
-        ApplySubtitleChoice(SubsBox.SelectedItem as Choice);
-        if (!SubsBox.IsDropDownOpen) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
+        ApplySubtitleChoice(SubsList.SelectedItem as Choice);
     }
 
     private void ClearActiveSubtitles()
@@ -864,10 +865,10 @@ public sealed partial class MainWindow : Window
         if (select)
         {
             _updatingUi = true;
-            for (int i = 0; i < SubsBox.Items.Count; i++)
-                if (SubsBox.Items[i] is Choice c && c.External == first) { SubsBox.SelectedIndex = i; break; }
+            for (int i = 0; i < SubsList.Items.Count; i++)
+                if (SubsList.Items[i] is Choice c && c.External == first) { SubsList.SelectedIndex = i; break; }
             _updatingUi = false;
-            ApplySubtitleChoice(SubsBox.SelectedItem as Choice);
+            ApplySubtitleChoice(SubsList.SelectedItem as Choice);
         }
     }
 
@@ -998,8 +999,89 @@ public sealed partial class MainWindow : Window
     private void UpdatePlayButton()
     {
         bool playing = _player.PlaybackSession.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Opening or MediaPlaybackState.Buffering;
-        var symbol = playing ? Symbol.Pause : Symbol.Play;
-        if (PlayIcon.Symbol != symbol) PlayIcon.Symbol = symbol;
+        string glyph = playing ? "\uF8AE" : "\uF5B0"; // Segoe Fluent Icons: Pause / Play (filled)
+        if (PlayIcon.Glyph != glyph)
+        {
+            PlayIcon.Glyph = glyph;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(PlayButton, playing ? "Pause" : "Play");
+        }
+    }
+
+    // ------------------------------------------------------------------ previous / next video in the folder
+
+    /// <summary>Previous restarts the current video when it has played longer than this, as in most players.</summary>
+    private static readonly TimeSpan RestartThreshold = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Previous: back to the start of the video; within the first 3 seconds, the previous video in the folder (or the
+    /// start again, at the first one).
+    /// </summary>
+    private async void PlayPrevious()
+    {
+        if (_item == null || _path == null) return;
+        OnUserActivity();
+        var session = _player.PlaybackSession;
+        if (session.Position > RestartThreshold) { session.Position = TimeSpan.Zero; RenderSubtitles(); return; }
+        string? previous = await NeighbourVideoAsync(-1);
+        if (previous != null) OpenMedia(previous);
+        else { session.Position = TimeSpan.Zero; RenderSubtitles(); }
+    }
+
+    /// <summary>Next: the next video in the folder; nothing after the last one.</summary>
+    private async void PlayNext()
+    {
+        if (_item == null || _path == null) return;
+        OnUserActivity();
+        string? next = await NeighbourVideoAsync(1);
+        if (next != null) OpenMedia(next);
+        else NextButton.IsEnabled = false;
+    }
+
+    /// <summary>Previous works whenever a video is open; Next only when the folder has a video after this one.</summary>
+    private async void UpdateFolderButtons()
+    {
+        string? path = _path;
+        PreviousButton.IsEnabled = path != null;
+        NextButton.IsEnabled = false;
+        if (path == null) return;
+        string? next = await NeighbourVideoAsync(1);
+        if (_path == path) NextButton.IsEnabled = next != null;
+    }
+
+    /// <summary>
+    /// The video before (step −1) or after (step 1) the open one in its folder, in File Explorer's order (numbers in
+    /// names sorted by value, so "Episode 2" comes before "Episode 10"). The folder is read again each time, so
+    /// files added or removed meanwhile count; reading it runs in the background (it may be a network folder).
+    /// </summary>
+    private async Task<string?> NeighbourVideoAsync(int step)
+    {
+        string? path = _path;
+        if (path == null) return null;
+        try
+        {
+            return await Task.Run(() =>
+            {
+                var dir = new DirectoryInfo(Path.GetDirectoryName(path)!);
+                var names = dir.EnumerateFiles()
+                    .Where(f => (f.Attributes & (System.IO.FileAttributes.Hidden | System.IO.FileAttributes.System)) == 0
+                                && VideoExtensions.Contains(f.Extension.ToLowerInvariant()))
+                    .Select(f => f.Name)
+                    .ToList();
+                names.Sort(NativeMethods.StrCmpLogicalW);
+                string current = Path.GetFileName(path);
+                // Where the open file is, or would be if it was renamed or deleted meanwhile.
+                int at = names.FindIndex(n => string.Equals(n, current, StringComparison.OrdinalIgnoreCase));
+                int index = at >= 0 ? at + step
+                          : step > 0 ? names.FindIndex(n => NativeMethods.StrCmpLogicalW(n, current) > 0)
+                          : names.FindLastIndex(n => NativeMethods.StrCmpLogicalW(n, current) < 0);
+                return index >= 0 && index < names.Count ? Path.Combine(dir.FullName, names[index]) : null;
+            });
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"folder not readable: {ex.Message}");
+            return null;
+        }
     }
 
     private void OnTick()
@@ -1014,7 +1096,8 @@ public sealed partial class MainWindow : Window
             SeekSlider.Value = Math.Min(pos.TotalSeconds, dur.TotalSeconds);
             _settingSeek = false;
         }
-        TimeText.Text = $"{Fmt(pos)} / {Fmt(dur)}";
+        PositionText.Text = Fmt(pos);
+        DurationText.Text = Fmt(dur);
 
         while (_incomingCues.TryDequeue(out var cue)) _cues.Add(cue);
         while (_incomingImages.TryDequeue(out var img)) _images.Add(img);
@@ -1035,7 +1118,7 @@ public sealed partial class MainWindow : Window
 
         if (Bar.Visibility == Visibility.Visible && (DateTime.UtcNow - _lastActivity).TotalSeconds > 3
             && TopBar.Visibility != Visibility.Visible && !PointerOverBar(cursor)
-            && !_seekDragging && !AudioBox.IsDropDownOpen && !ConvertBox.IsDropDownOpen && !SubsBox.IsDropDownOpen && !_dialogOpen
+            && !_seekDragging && _openFlyouts == 0 && !_dialogOpen
             && s.PlaybackState == MediaPlaybackState.Playing)
         {
             Bar.Visibility = Visibility.Collapsed;
@@ -1074,13 +1157,13 @@ public sealed partial class MainWindow : Window
         if (_fullscreen)
         {
             AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
-            FullscreenIcon.Symbol = Symbol.BackToWindow;
+            FullscreenIcon.Glyph = "\uE73F"; // BackToWindow
             _lastActivity = DateTime.UtcNow;
         }
         else
         {
             AppWindow.SetPresenter(_windowedPresenter);
-            FullscreenIcon.Symbol = Symbol.FullScreen;
+            FullscreenIcon.Glyph = "\uE740"; // FullScreen
             Bar.Visibility = Visibility.Visible;
             TopBar.Visibility = Visibility.Collapsed;
             SetCursorVisible(true);
@@ -1312,14 +1395,17 @@ public sealed partial class MainWindow : Window
             details.AddRange(ExternalSubtitleInfo());
             if (_item != null && details.Count == 1) details.AddRange(WindowsStreamInfo());
 
-            double width = Math.Min(1500, Math.Max(700, Root.ActualWidth - 80));
-            var grid = new Grid { ColumnSpacing = 28, Width = width - 64 };
+            // Three columns side by side; in a narrow window, one under the other.
+            double width = Math.Min(1500, Math.Max(360, Root.ActualWidth - 80));
+            bool stacked = width < 760;
+            var grid = new Grid { ColumnSpacing = 28, RowSpacing = 24, Width = width - 64 };
             var columns = new[] { ("File Details", details), ("Transformations", transformations), ("Playback", playback) };
             for (int i = 0; i < columns.Length; i++)
             {
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                if (stacked) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                else grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 var column = InfoColumn(columns[i].Item1, columns[i].Item2);
-                Grid.SetColumn(column, i);
+                if (stacked) Grid.SetRow(column, i); else Grid.SetColumn(column, i);
                 grid.Children.Add(column);
             }
             var dialog = new ContentDialog
@@ -1542,7 +1628,7 @@ public sealed partial class MainWindow : Window
         if (_item != null && sel >= 0 && sel < _item.AudioTracks.Count)
         {
             var t = _item.AudioTracks[sel];
-            a.Add("Track", (AudioBox.SelectedItem as Choice)?.Text);
+            a.Add("Track", (AudioList.SelectedItem as Choice)?.Text);
             a.Add("Language", MediaInfo.Language(t.Language));
             try
             {
@@ -1563,7 +1649,7 @@ public sealed partial class MainWindow : Window
         list.Add(a);
 
         var s = new InfoSection("Subtitles");
-        var choice = SubsBox.SelectedItem as Choice;
+        var choice = SubsList.SelectedItem as Choice;
         if (choice == null || (choice.Embedded < 0 && choice.External < 0 && choice.Remuxed == 0)) s.Add("Track", "off");
         else
         {
@@ -1599,10 +1685,22 @@ public sealed partial class MainWindow : Window
     private void OnPlayClick(object sender, RoutedEventArgs e) { TogglePlay(); FocusVideo(); }
     private void OnFullscreenClick(object sender, RoutedEventArgs e) { ToggleFullscreen(); FocusVideo(); }
     private void OnInfoClick(object sender, RoutedEventArgs e) => _ = ShowInfoAsync();
-    private void OnLoadSubsClick(object sender, RoutedEventArgs e) => BrowseForSubtitles();
-    // The ComboBox focuses itself after closing; move focus afterwards so the shortcut keys work again.
-    private void OnDropDownClosed(object? sender, object e) =>
+    private void OnPreviousClick(object sender, RoutedEventArgs e) { PlayPrevious(); FocusVideo(); }
+    private void OnNextClick(object sender, RoutedEventArgs e) { PlayNext(); FocusVideo(); }
+    private void OnLoadSubsClick(object sender, RoutedEventArgs e) { SubsFlyout.Hide(); BrowseForSubtitles(); }
+
+    /// <summary>Audio, subtitle and volume flyouts open: the bar stays, and the shortcut keys leave the flyout alone.</summary>
+    private int _openFlyouts;
+
+    private void OnBarFlyoutOpened(object? sender, object e) => _openFlyouts++;
+
+    private void OnBarFlyoutClosed(object? sender, object e)
+    {
+        _openFlyouts = Math.Max(0, _openFlyouts - 1);
+        OnUserActivity(); // the bar stays its usual 3 s after a choice
+        // The button that opened the flyout takes the focus back; give it to the video, so the shortcut keys work.
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusVideo);
+    }
     /// <summary>
     /// A click on the picture plays / pauses at once. A double-click (fullscreen) starts with a click, so its toggle is
     /// undone when the second click arrives.
@@ -1636,7 +1734,43 @@ public sealed partial class MainWindow : Window
 
     private void OnVolumeChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_player != null) _player.Volume = e.NewValue / 100.0;
+        if (_player == null) return; // also fires during InitializeComponent
+        _player.Volume = e.NewValue / 100.0;
+        if (e.NewValue > 0) _player.IsMuted = false; // moving the slider unmutes, as in other players
+        UpdateVolumeIcons();
+    }
+
+    private void OnMuteClick(object sender, RoutedEventArgs e) => ToggleMute();
+
+    private void ToggleMute()
+    {
+        _player.IsMuted = !_player.IsMuted;
+        if (!_player.IsMuted && VolumeSlider.Value == 0) VolumeSlider.Value = 20;
+        UpdateVolumeIcons();
+    }
+
+    private void ChangeVolume(double delta) => VolumeSlider.Value = Math.Clamp(VolumeSlider.Value + delta, 0, 100);
+
+    /// <summary>The mouse wheel over the volume button changes the volume, 5 % a notch.</summary>
+    private void OnVolumeWheel(object sender, PointerRoutedEventArgs e)
+    {
+        int delta = e.GetCurrentPoint(VolumeButton).Properties.MouseWheelDelta;
+        if (delta != 0) ChangeVolume(Math.Sign(delta) * 5 * Math.Max(1, Math.Abs(delta) / 120)); // 120 = one notch
+        e.Handled = true;
+    }
+
+    private void UpdateVolumeIcons()
+    {
+        double v = VolumeSlider.Value;
+        // Segoe Fluent Icons: Mute, Volume1, Volume2, Volume3 (more waves = louder).
+        string glyph = _player.IsMuted || v == 0 ? "\uE74F" : v < 34 ? "\uE993" : v < 67 ? "\uE994" : "\uE995";
+        VolumeIcon.Glyph = glyph;
+        MuteIcon.Glyph = glyph;
+        VolumeText.Text = $"{v:0}";
+        string name = _player.IsMuted ? "Volume (muted)" : $"Volume {v:0} %";
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(VolumeButton, name);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(MuteButton, _player.IsMuted ? "Unmute" : "Mute");
+        ToolTipService.SetToolTip(MuteButton, _player.IsMuted ? "Unmute (M)" : "Mute (M)");
     }
 
     private void OnSeekValueChanged(object sender, RangeBaseValueChangedEventArgs e)
@@ -1652,9 +1786,9 @@ public sealed partial class MainWindow : Window
     {
         OnUserActivity();
         var focused = FocusManager.GetFocusedElement(Root.XamlRoot);
-        // Typing in the offset box, or a dropdown open: leave keys alone. A focused, closed ComboBox keeps only
-        // its arrow keys; the other shortcuts still work. Space plays / pauses unless a dropdown is open.
-        bool dropDownOpen = AudioBox.IsDropDownOpen || ConvertBox.IsDropDownOpen || SubsBox.IsDropDownOpen;
+        // Typing in the offset box, or a flyout open: leave keys alone. A focused, closed ComboBox keeps only
+        // its arrow keys; the other shortcuts still work. Space plays / pauses unless a flyout is open.
+        bool dropDownOpen = _openFlyouts > 0 || ConvertBox.IsDropDownOpen;
         bool typing = focused is TextBox || dropDownOpen;
         bool comboFocused = focused is ComboBox or ComboBoxItem;
         bool navKey = e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down;
@@ -1667,8 +1801,14 @@ public sealed partial class MainWindow : Window
             case VirtualKey.Space when !dropDownOpen: TogglePlay(); break;
             case VirtualKey.Left when !editing: Skip(-SkipStep); break;
             case VirtualKey.Right when !editing: Skip(SkipStep); break;
-            case VirtualKey.Up when !editing: VolumeSlider.Value = Math.Min(100, VolumeSlider.Value + 5); break;
-            case VirtualKey.Down when !editing: VolumeSlider.Value = Math.Max(0, VolumeSlider.Value - 5); break;
+            case VirtualKey.Up when !editing: ChangeVolume(5); break;
+            case VirtualKey.Down when !editing: ChangeVolume(-5); break;
+            case VirtualKey.M when !editing && !ctrl: ToggleMute(); break;
+            case VirtualKey.B when ctrl && !typing: PlayPrevious(); break; // as in Windows Media Player
+            case VirtualKey.F when ctrl && !typing: PlayNext(); break;
+            case (VirtualKey)177: PlayPrevious(); break;                   // media keys: previous track,
+            case (VirtualKey)176: PlayNext(); break;                       // next track,
+            case (VirtualKey)179: TogglePlay(); break;                     // play / pause
             case VirtualKey.F when !editing && !ctrl:
             case VirtualKey.F11: ToggleFullscreen(); break;
             case VirtualKey.Escape when _fullscreen: ToggleFullscreen(); break;
@@ -1684,7 +1824,7 @@ public sealed partial class MainWindow : Window
     /// <summary>Space was taken on key down; keep its key up from a focused button (which would click it).</summary>
     private void OnPreviewKeyUp(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Space && !(AudioBox.IsDropDownOpen || ConvertBox.IsDropDownOpen || SubsBox.IsDropDownOpen)) e.Handled = true;
+        if (e.Key == VirtualKey.Space && !(_openFlyouts > 0 || ConvertBox.IsDropDownOpen)) e.Handled = true;
     }
 
     // ------------------------------------------------------------------ drag and drop
@@ -1734,8 +1874,18 @@ internal sealed partial class TimeConverter : Microsoft.UI.Xaml.Data.IValueConve
     public object ConvertBack(object value, Type targetType, object parameter, string language) => throw new NotSupportedException();
 }
 
+/// <summary>Shows a list item as its text (the track lists hold <c>Choice</c> records).</summary>
+public sealed partial class ToTextConverter : Microsoft.UI.Xaml.Data.IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, string language) => value?.ToString() ?? "";
+
+    public object ConvertBack(object value, Type targetType, object parameter, string language) => throw new NotSupportedException();
+}
+
 internal static partial class NativeMethods
 {
+    /// <summary>File Explorer's name order: digits compare as numbers.</summary>
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int StrCmpLogicalW(string a, string b);
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X, Y; }
 

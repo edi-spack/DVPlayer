@@ -56,20 +56,27 @@ as HDR10.
 The app icon (`Assets\DVPlayer.ico`) is drawn by `Assets\make-icon.ps1`; run it again after changing the design.
 
 ## Controls
+The control bar has the file and track buttons on the left, the transport in the centre and volume and window
+buttons on the right, with the seek bar above and the status line below. The audio, subtitle and volume buttons open
+a panel above the bar. The window can be made as narrow as 600 pixels (at 100 % scaling) and the bar still fits.
+
 | Action | Mouse | Keyboard |
 |---|---|---|
-| Play / pause | ▶ button or click the video | Space (anywhere, unless a list is open) |
-| Back / forward 10 s | ↶ 10s / 10s ↷ | Left / Right |
+| Play / pause | ▶ button or click the video | Space (anywhere, unless a panel is open), media key |
+| Back / forward 10 s | ↶ 10 / ↷ 10 buttons | Left / Right |
+| Previous / next video in the folder | ⏮ / ⏭ buttons | Ctrl+B / Ctrl+F, media keys |
 | Seek | click or drag the bar | |
-| Audio track | "Audio" list | |
-| Subtitle track (embedded or loaded) | "Subs" list | |
-| Load external subtitles (see below) | "Load…" or drag the file onto the window | |
-| Subtitle offset (+ = later) | the number box and its ▲ / ▼ buttons | `[` / `]` (±0.1 s) |
-| Volume | slider | Up / Down |
+| Audio track, and the format DTS / TrueHD are converted to | ♫ button | |
+| Subtitle track (embedded or loaded), load a subtitle file, subtitle offset (+ = later) | subtitles button, or drag the file onto the window | `[` / `]` (offset ±0.1 s) |
+| Volume, mute | speaker button (or the mouse wheel over it) | Up / Down, M |
 | Fullscreen | fullscreen button or double-click video | F / F11, Esc to leave |
 | Window buttons in fullscreen (minimize, exit full screen in place of maximize, close) | move the pointer to the top edge of the screen | |
-| Open file | "Open…", drag & drop | Ctrl+O |
+| Open file | open button, drag & drop | Ctrl+O |
 | File, transformation and playback details | ⓘ button | I |
+
+Previous goes back to the start of the video; within its first 3 seconds it opens the previous video in the folder
+instead (at the first one, it goes back to the start). Next opens the next video and is greyed out at the last one.
+Videos are in File Explorer's order (numbers in names sorted by value: "Episode 2" before "Episode 10").
 
 External subtitle formats (recognised by their content, so a .sub or .txt file can be any of its kinds):
 - text: SubRip (.srt), WebVTT (.vtt), ASS / SSA, MicroDVD (.sub / .txt, frame-based: the file's own frame rate line
@@ -149,7 +156,7 @@ into PCM, and logs the answer. In a remuxed MKV such tracks are converted with F
 - Each cluster's audio is decoded and re-encoded when Windows reads that part of the virtual MP4, a few seconds ahead
   of playback. Packets lie on a fixed grid counted from the track's start, so parts converted separately (after a
   seek, say) join up exactly; decoding starts a little earlier (TrueHD can only start at a restart point).
-- The format is chosen in the box next to the audio track list, which appears when a file has such tracks:
+- The format is chosen in the audio panel (♫ button), which shows the choice when a file has such tracks:
   **FLAC** (lossless, up to 7.1, the default), **AAC** (384 kb/s for 5.1) or **AC-3** (Dolby Digital, 640 kb/s).
   AAC and AC-3 carry at most 5.1; 7.1 is downmixed. Changing it reopens the file at the same position, with the same
   audio and subtitle tracks; the choice is saved in `%APPDATA%\DVPlayer\settings.txt`.

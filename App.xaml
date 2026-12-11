@@ -2,12 +2,15 @@
     x:Class="DVPlayer.App"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:DVPlayer"
     RequestedTheme="Dark">
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
+            <!-- Shows a list item (a track choice) as its text. -->
+            <local:ToTextConverter x:Key="ToText" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>

@@ -136,160 +136,306 @@
             </StackPanel>
         </Grid>
 
-        <!-- Control bar -->
+        <!-- Control bar: the seek row, the controls row (file and tracks on the left, transport in the centre, volume
+             and window on the right) and the status line. The window's minimum width (MainWindow.xaml.cs) keeps the
+             three groups of the controls row from overlapping. -->
         <Grid x:Name="Bar"
               Grid.Row="1"
               VerticalAlignment="Bottom"
               Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}"
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               BorderThickness="0,1,0,0"
-              Padding="12,2,12,6"
-              RowSpacing="2">
+              Padding="16,2,16,6">
+            <Grid.Resources>
+                <!-- Every button in the bar is 40 × 40 and has no fill until the pointer is over it; play / pause is a
+                     48 × 48 accent circle. -->
+                <Style x:Key="BarButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                    <Setter Property="Width" Value="40" />
+                    <Setter Property="Height" Value="40" />
+                    <Setter Property="Padding" Value="0" />
+                    <Setter Property="Background" Value="Transparent" />
+                    <Setter Property="BorderThickness" Value="0" />
+                    <Setter Property="VerticalAlignment" Value="Center" />
+                </Style>
+                <!-- A disabled bar button keeps no fill either (Previous and Next before a file is open). -->
+                <SolidColorBrush x:Key="ButtonBackgroundDisabled" Color="Transparent" />
+                <Style x:Key="BarFlyout" TargetType="FlyoutPresenter" BasedOn="{StaticResource DefaultFlyoutPresenterStyle}">
+                    <Setter Property="Padding" Value="16,14,16,16" />
+                </Style>
+                <Style x:Key="FlyoutHeader" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
+                    <Setter Property="Margin" Value="0,0,0,4" />
+                </Style>
+                <Style x:Key="FlyoutNote" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
+                    <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <Setter Property="TextWrapping" Value="Wrap" />
+                </Style>
+                <!-- A track list entry; track names can be long, so they wrap. -->
+                <DataTemplate x:Key="ChoiceTemplate">
+                    <TextBlock Margin="0,7" Text="{Binding Converter={StaticResource ToText}}" TextWrapping="Wrap" />
+                </DataTemplate>
+            </Grid.Resources>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <!-- Seek row -->
+            <!-- Seek row: position, seek bar, duration -->
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
+                <TextBlock x:Name="PositionText"
+                           MinWidth="52"
+                           VerticalAlignment="Center"
+                           TextAlignment="Right"
+                           Style="{ThemeResource CaptionTextBlockStyle}"
+                           Typography.NumeralAlignment="Tabular"
+                           Text="0:00:00" />
                 <Slider x:Name="SeekSlider"
+                        Grid.Column="1"
+                        VerticalAlignment="Center"
                         Minimum="0"
                         Maximum="1"
                         StepFrequency="0.1"
                         IsEnabled="False"
                         IsTabStop="False"
                         ValueChanged="OnSeekValueChanged"
-                        ToolTipService.ToolTip="Seek" />
-                <TextBlock x:Name="TimeText"
-                           Grid.Column="1"
+                        AutomationProperties.Name="Seek" />
+                <TextBlock x:Name="DurationText"
+                           Grid.Column="2"
+                           MinWidth="52"
                            VerticalAlignment="Center"
-                           FontFamily="Segoe UI Variable Text"
-                           Text="0:00:00 / 0:00:00" />
+                           Style="{ThemeResource CaptionTextBlockStyle}"
+                           Typography.NumeralAlignment="Tabular"
+                           Text="0:00:00" />
             </Grid>
 
-            <!-- Controls row -->
-            <Grid Grid.Row="1" ColumnSpacing="6">
+            <!-- Controls row. The side columns share the rest of the width equally, so the transport stays centred. -->
+            <Grid Grid.Row="1" Height="52">
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" MaxWidth="260" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" MaxWidth="280" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel Orientation="Horizontal" Spacing="4">
-                    <Button Click="OnOpenClick" ToolTipService.ToolTip="Open a video file (Ctrl+O)">
-                        <SymbolIcon Symbol="OpenFile" />
+                <!-- File and tracks -->
+                <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Left" VerticalAlignment="Center">
+                    <Button Style="{StaticResource BarButton}"
+                            Click="OnOpenClick"
+                            AutomationProperties.Name="Open"
+                            ToolTipService.ToolTip="Open a video file (Ctrl+O)">
+                        <FontIcon Glyph="&#xE8E5;" FontSize="16" />
                     </Button>
-                    <Button Click="OnBackClick" ToolTipService.ToolTip="Back 10 seconds (Left arrow)">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <FontIcon Glyph="&#xE7A7;" FontSize="16" />
-                            <TextBlock Text="10s" />
-                        </StackPanel>
+
+                    <Button x:Name="AudioButton"
+                            Style="{StaticResource BarButton}"
+                            AutomationProperties.Name="Audio"
+                            ToolTipService.ToolTip="Audio track">
+                        <FontIcon Glyph="&#xE8D6;" FontSize="16" />
+                        <Button.Flyout>
+                            <Flyout x:Name="AudioFlyout"
+                                    Placement="TopEdgeAlignedLeft"
+                                    FlyoutPresenterStyle="{StaticResource BarFlyout}"
+                                    Opened="OnBarFlyoutOpened"
+                                    Closed="OnBarFlyoutClosed">
+                                <StackPanel Width="340" Spacing="16">
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource FlyoutHeader}" Text="Audio track" />
+                                        <ListView x:Name="AudioList"
+                                                  MaxHeight="320"
+                                                  SelectionMode="Single"
+                                                  ItemTemplate="{StaticResource ChoiceTemplate}"
+                                                  SelectionChanged="OnAudioSelectionChanged" />
+                                    </StackPanel>
+                                    <!-- Shown when the file has audio Windows can't decode (DTS, TrueHD). -->
+                                    <StackPanel x:Name="ConvertPanel" Visibility="Collapsed">
+                                        <TextBlock Style="{StaticResource FlyoutHeader}" Text="Convert DTS and TrueHD to" />
+                                        <ComboBox x:Name="ConvertBox"
+                                                  HorizontalAlignment="Stretch"
+                                                  SelectionChanged="OnConvertSelectionChanged"
+                                                  AutomationProperties.Name="Convert DTS and TrueHD to">
+                                            <ComboBoxItem Content="FLAC (lossless, up to 7.1)" Tag="flac" />
+                                            <ComboBoxItem Content="AAC (up to 5.1; 7.1 is downmixed)" Tag="aac" />
+                                            <ComboBoxItem Content="AC-3 / Dolby Digital (up to 5.1)" Tag="ac3" />
+                                        </ComboBox>
+                                        <TextBlock Margin="0,6,0,0"
+                                                   Style="{StaticResource FlyoutNote}"
+                                                   Text="Windows can't decode these formats, so DV Player converts them while playing. Changing the format reopens the file at the same position." />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+
+                    <Button x:Name="SubsButton"
+                            Style="{StaticResource BarButton}"
+                            AutomationProperties.Name="Subtitles"
+                            ToolTipService.ToolTip="Subtitles">
+                        <FontIcon Glyph="&#xED1E;" FontSize="16" />
+                        <Button.Flyout>
+                            <Flyout x:Name="SubsFlyout"
+                                    Placement="TopEdgeAlignedLeft"
+                                    FlyoutPresenterStyle="{StaticResource BarFlyout}"
+                                    Opened="OnBarFlyoutOpened"
+                                    Closed="OnBarFlyoutClosed">
+                                <StackPanel Width="340" Spacing="16">
+                                    <StackPanel>
+                                        <TextBlock Style="{StaticResource FlyoutHeader}" Text="Subtitles" />
+                                        <ListView x:Name="SubsList"
+                                                  MaxHeight="320"
+                                                  SelectionMode="Single"
+                                                  ItemTemplate="{StaticResource ChoiceTemplate}"
+                                                  SelectionChanged="OnSubtitleSelectionChanged" />
+                                    </StackPanel>
+                                    <Button HorizontalAlignment="Stretch"
+                                            Click="OnLoadSubsClick"
+                                            AutomationProperties.Name="Load subtitle file"
+                                            ToolTipService.ToolTip="SubRip, WebVTT, ASS / SSA, MicroDVD, TTML, PGS (.sup), VobSub (.idx / .sub) and more. You can also drag the file onto the window.">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <FontIcon Glyph="&#xE8E5;" FontSize="16" />
+                                            <TextBlock Text="Load subtitle file…" />
+                                        </StackPanel>
+                                    </Button>
+                                    <StackPanel>
+                                        <NumberBox x:Name="OffsetBox"
+                                                   Header="Offset in seconds"
+                                                   Value="0"
+                                                   Minimum="-600"
+                                                   Maximum="600"
+                                                   SmallChange="0.1"
+                                                   LargeChange="1"
+                                                   SpinButtonPlacementMode="Inline"
+                                                   ValueChanged="OnOffsetChanged" />
+                                        <TextBlock Margin="0,6,0,0"
+                                                   Style="{StaticResource FlyoutNote}"
+                                                   Text="Positive: subtitles appear later; negative: earlier. [ and ] change it by 0.1 s while playing." />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+                </StackPanel>
+
+                <!-- Transport -->
+                <StackPanel Grid.Column="1" Margin="16,0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="PreviousButton"
+                            Style="{StaticResource BarButton}"
+                            Click="OnPreviousClick"
+                            IsEnabled="False"
+                            AutomationProperties.Name="Previous"
+                            ToolTipService.ToolTip="Back to the start; at the start, the previous video in the folder (Ctrl+B)">
+                        <FontIcon Glyph="&#xF8AC;" FontSize="16" />
+                    </Button>
+                    <Button x:Name="BackButton"
+                            Style="{StaticResource BarButton}"
+                            Click="OnBackClick"
+                            IsEnabled="False"
+                            AutomationProperties.Name="Back 10 seconds"
+                            ToolTipService.ToolTip="Back 10 seconds (Left arrow)">
+                        <Grid Width="24" Height="24">
+                            <FontIcon Glyph="&#xED3C;" FontSize="24" />
+                        </Grid>
                     </Button>
                     <Button x:Name="PlayButton"
                             Style="{ThemeResource AccentButtonStyle}"
-                            Width="52"
-                            Click="OnPlayClick"
-                            ToolTipService.ToolTip="Play / pause (Space)">
-                        <SymbolIcon x:Name="PlayIcon" Symbol="Play" />
-                    </Button>
-                    <Button Click="OnForwardClick" ToolTipService.ToolTip="Forward 10 seconds (Right arrow)">
-                        <StackPanel Orientation="Horizontal" Spacing="6">
-                            <TextBlock Text="10s" />
-                            <FontIcon Glyph="&#xE7A6;" FontSize="16" />
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
-
-                <TextBlock Grid.Column="1" Text="Audio" VerticalAlignment="Center" Margin="12,0,0,0"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <Grid Grid.Column="2" ColumnSpacing="4">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <ComboBox x:Name="AudioBox"
-                              DropDownClosed="OnDropDownClosed"
-                              HorizontalAlignment="Stretch"
-                              MinWidth="110"
-                              SelectionChanged="OnAudioSelectionChanged"
-                              ToolTipService.ToolTip="Audio track" />
-                    <!-- Shown when the file has audio Windows can't decode (DTS, TrueHD): what it is converted to. -->
-                    <ComboBox x:Name="ConvertBox"
-                              Grid.Column="1"
-                              DropDownClosed="OnDropDownClosed"
-                              SelectionChanged="OnConvertSelectionChanged"
-                              Visibility="Collapsed"
-                              ToolTipService.ToolTip="Format for audio Windows can't decode (DTS, TrueHD). Changing it reopens the file at the same position.">
-                        <ComboBoxItem Content="FLAC" Tag="flac" ToolTipService.ToolTip="Lossless, up to 7.1" />
-                        <ComboBoxItem Content="AAC" Tag="aac" ToolTipService.ToolTip="Lossy, up to 5.1 (7.1 is downmixed)" />
-                        <ComboBoxItem Content="AC-3" Tag="ac3" ToolTipService.ToolTip="Dolby Digital, lossy, up to 5.1 (7.1 is downmixed)" />
-                    </ComboBox>
-                </Grid>
-
-                <TextBlock Grid.Column="3" Text="Subs" VerticalAlignment="Center" Margin="8,0,0,0"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <ComboBox x:Name="SubsBox"
-                          DropDownClosed="OnDropDownClosed"
-                          Grid.Column="4"
-                          HorizontalAlignment="Stretch"
-                          MinWidth="110"
-                          SelectionChanged="OnSubtitleSelectionChanged"
-                          ToolTipService.ToolTip="Subtitle track" />
-                <Button Grid.Column="5"
-                        Click="OnLoadSubsClick"
-                        ToolTipService.ToolTip="Load an external .srt / .ass / .vtt file (you can also drag it onto the window)">
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <FontIcon Glyph="&#xED1E;" FontSize="16" />
-                        <TextBlock Text="Load…" />
-                    </StackPanel>
-                </Button>
-
-                <NumberBox x:Name="OffsetBox"
-                           Grid.Column="6"
-                           Margin="8,0,0,0"
-                           Width="132"
-                           Value="0"
-                           Minimum="-600"
-                           Maximum="600"
-                           SmallChange="0.1"
-                           LargeChange="1"
-                           SpinButtonPlacementMode="Inline"
-                           ValueChanged="OnOffsetChanged"
-                           ToolTipService.ToolTip="Subtitle offset in seconds. Positive = subtitles appear later, negative = earlier. Shortcuts: [ = −0.1 s, ] = +0.1 s" />
-
-                <StackPanel Grid.Column="7" Orientation="Horizontal" Spacing="6" Margin="8,0,0,0">
-                    <FontIcon Glyph="&#xE767;" FontSize="16" VerticalAlignment="Center" />
-                    <Slider x:Name="VolumeSlider"
-                            Width="96"
-                            Minimum="0"
-                            Maximum="100"
-                            Value="100"
-                            IsTabStop="False"
+                            Width="48"
+                            Height="48"
+                            Padding="0"
+                            CornerRadius="24"
                             VerticalAlignment="Center"
-                            ValueChanged="OnVolumeChanged"
-                            ToolTipService.ToolTip="Volume (Up / Down arrows)" />
+                            Click="OnPlayClick"
+                            AutomationProperties.Name="Play"
+                            ToolTipService.ToolTip="Play / pause (Space)">
+                        <FontIcon x:Name="PlayIcon" Glyph="&#xF5B0;" FontSize="20" />
+                    </Button>
+                    <Button x:Name="ForwardButton"
+                            Style="{StaticResource BarButton}"
+                            Click="OnForwardClick"
+                            IsEnabled="False"
+                            AutomationProperties.Name="Forward 10 seconds"
+                            ToolTipService.ToolTip="Forward 10 seconds (Right arrow)">
+                        <!-- Segoe Fluent Icons has "back 10" but no "forward 10": the arc of "back 10" (above 10.75 of
+                             its 24 px), mirrored, over its digits, so both buttons match. -->
+                        <Grid Width="24" Height="24">
+                            <FontIcon Glyph="&#xED3C;" FontSize="24" RenderTransformOrigin="0.5,0.5">
+                                <FontIcon.Clip>
+                                    <RectangleGeometry Rect="0,0,24,10.75" />
+                                </FontIcon.Clip>
+                                <FontIcon.RenderTransform>
+                                    <ScaleTransform ScaleX="-1" />
+                                </FontIcon.RenderTransform>
+                            </FontIcon>
+                            <FontIcon Glyph="&#xED3C;" FontSize="24">
+                                <FontIcon.Clip>
+                                    <RectangleGeometry Rect="0,10.75,24,13.25" />
+                                </FontIcon.Clip>
+                            </FontIcon>
+                        </Grid>
+                    </Button>
+                    <Button x:Name="NextButton"
+                            Style="{StaticResource BarButton}"
+                            Click="OnNextClick"
+                            IsEnabled="False"
+                            AutomationProperties.Name="Next"
+                            ToolTipService.ToolTip="Next video in the folder (Ctrl+F)">
+                        <FontIcon Glyph="&#xF8AD;" FontSize="16" />
+                    </Button>
                 </StackPanel>
 
-                <StackPanel Grid.Column="8" Orientation="Horizontal" Spacing="4">
-                    <Button Click="OnInfoClick"
+                <!-- Volume and window -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button x:Name="VolumeButton"
+                            Style="{StaticResource BarButton}"
+                            PointerWheelChanged="OnVolumeWheel"
+                            AutomationProperties.Name="Volume"
+                            ToolTipService.ToolTip="Volume (Up / Down arrows, or the mouse wheel here; M mutes)">
+                        <FontIcon x:Name="VolumeIcon" Glyph="&#xE995;" FontSize="16" />
+                        <Button.Flyout>
+                            <Flyout x:Name="VolumeFlyout"
+                                    Placement="Top"
+                                    FlyoutPresenterStyle="{StaticResource BarFlyout}"
+                                    Opened="OnBarFlyoutOpened"
+                                    Closed="OnBarFlyoutClosed">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="MuteButton"
+                                            Style="{StaticResource BarButton}"
+                                            Click="OnMuteClick"
+                                            AutomationProperties.Name="Mute"
+                                            ToolTipService.ToolTip="Mute (M)">
+                                        <FontIcon x:Name="MuteIcon" Glyph="&#xE995;" FontSize="16" />
+                                    </Button>
+                                    <Slider x:Name="VolumeSlider"
+                                            Width="180"
+                                            VerticalAlignment="Center"
+                                            Minimum="0"
+                                            Maximum="100"
+                                            Value="100"
+                                            ValueChanged="OnVolumeChanged"
+                                            AutomationProperties.Name="Volume" />
+                                    <TextBlock x:Name="VolumeText"
+                                               MinWidth="28"
+                                               VerticalAlignment="Center"
+                                               TextAlignment="Right"
+                                               Typography.NumeralAlignment="Tabular"
+                                               Text="100" />
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+                    <Button Style="{StaticResource BarButton}"
+                            Click="OnInfoClick"
                             AutomationProperties.Name="Info"
                             ToolTipService.ToolTip="File, transformation and playback details (I)">
                         <FontIcon Glyph="&#xE946;" FontSize="16" />
                     </Button>
-                    <Button Click="OnFullscreenClick"
-                            ToolTipService.ToolTip="Fullscreen (F, F11 or double-click the video; Esc to leave)">
-                        <SymbolIcon x:Name="FullscreenIcon" Symbol="FullScreen" />
+                    <Button Style="{StaticResource BarButton}"
+                            Click="OnFullscreenClick"
+                            AutomationProperties.Name="Full screen"
+                            ToolTipService.ToolTip="Full screen (F, F11 or double-click the video; Esc to leave)">
+                        <FontIcon x:Name="FullscreenIcon" Glyph="&#xE740;" FontSize="16" />
                     </Button>
                 </StackPanel>
             </Grid>
@@ -297,7 +443,8 @@
             <!-- Status line -->
             <TextBlock x:Name="StatusText"
                        Grid.Row="2"
-                       Margin="2,2,0,0"
+                       HorizontalAlignment="Center"
+                       TextAlignment="Center"
                        Style="{ThemeResource CaptionTextBlockStyle}"
                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
                        TextTrimming="CharacterEllipsis"
