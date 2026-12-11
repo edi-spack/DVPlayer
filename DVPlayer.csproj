@@ -40,12 +40,9 @@
     <None Remove="Assets\make-icon.ps1" />
     <Content Remove="Assets\make-icon.ps1" />
   </ItemGroup>
-  <!-- FFmpeg (LGPL), used only to convert audio Windows can't decode; get-ffmpeg.cmd downloads it. -->
-  <ItemGroup>
-    <None Include="ffmpeg\*.dll;ffmpeg\LICENSE.txt;ffmpeg\BUILD.txt" Link="ffmpeg\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <!-- libdovi (MIT), converts Dolby Vision profile 7 metadata to 8.1; get-libdovi.cmd downloads it. -->
-    <None Include="dovi\dovi.dll;dovi\LICENSE.txt" Link="dovi\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-  </ItemGroup>
+  <!-- FFmpeg (LGPL) and libdovi (MIT): downloaded by the build, checked against their SHA-256 and copied into the
+       ffmpeg and dovi folders next to the exe. -->
+  <Import Project="NativeDeps.targets" />
 
   <!-- The Windows App SDK runtime also carries its AI and widget files (about 45 MB); the player never loads them. -->
   <Target Name="LeaveOutUnusedWindowsAppSDKFiles" BeforeTargets="AddMicrosoftWindowsAppSDKPayloadFilesFromMsix" DependsOnTargets="ExtractMicrosoftWindowsAppSDKMsixFiles">

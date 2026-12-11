@@ -6,8 +6,6 @@ rem For an update, raise <Version> in DVPlayer.csproj and run this again; keep t
 rem can make a small delta package from the previous one.
 setlocal
 cd /d "%~dp0"
-call "%~dp0get-ffmpeg.cmd" || echo Continuing without FFmpeg.
-call "%~dp0get-libdovi.cmd" || echo Continuing without libdovi.
 rem Start from an empty folder, so no file from an older build ends up in the installer.
 if exist publish rmdir /s /q publish
 if exist publish (echo Close DV Player first: publish\ is in use. & pause & exit /b 1)

@@ -163,6 +163,7 @@ public sealed partial class MainWindow : Window
         Video.SetMediaPlayer(null);
         _player.Dispose();
         _remux?.Dispose();
+        Updates.InstallDownloadedOnExit();
     }
 
     // ------------------------------------------------------------------ helpers

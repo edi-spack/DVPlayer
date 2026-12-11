@@ -1,0 +1,117 @@
+<Project>
+  <!--
+    The native libraries DV Player loads at run time. They aren't in the repository: the build downloads them, so a
+    clean checkout builds with one `dotnet publish`. Each download is pinned by its SHA-256 and the build fails if it
+    doesn't match. Downloads go to .native-cache\ (git-ignored); a stamp file holding the hash means later builds use
+    them without downloading again. Change Url and Sha256 together to update a library.
+
+    Both libraries exist for x64 only. Other runtimes build without them: the player then leaves out DTS / TrueHD
+    tracks of MKV files and plays Dolby Vision profile 7 as HDR10.
+
+    NativeDownload metadata:
+      Url        where to download from
+      Sha256     the download's SHA-256
+      Unzip      true to unzip the download, false to ship the downloaded file itself
+      SaveAs     name to save the download as (default: the URL's last part)
+      Files      the files to ship, inside the zip (or the downloaded file's name)
+      OutputDir  the folder next to DVPlayer.exe they go into
+  -->
+  <PropertyGroup>
+    <NativeCacheDir>$(MSBuildThisFileDirectory).native-cache\</NativeCacheDir>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
+    <!-- FFmpeg 8.1.4 (LGPL), used only to convert audio Windows can't decode (DTS, TrueHD). It holds only what the
+         audio converter uses: build-ffmpeg.sh builds it in the FFmpeg workflow (.github/workflows/ffmpeg.yml), which
+         publishes it as this repository's ffmpeg-8.1.4 release. -->
+    <NativeDownload Include="ffmpeg">
+      <Url>https://github.com/edi-spack/DVPlayer/releases/download/ffmpeg-8.1.4/ffmpeg-8.1.4-win-x64.zip</Url>
+      <Sha256>8ece36fb533f6e503ba120cef87d153ad8b43150bdb3056518607f0a64cc2b96</Sha256>
+      <Unzip>true</Unzip>
+      <Files>avcodec-62.dll;avutil-60.dll;swresample-6.dll;LICENSE.txt;BUILD.txt</Files>
+      <OutputDir>ffmpeg</OutputDir>
+    </NativeDownload>
+    <!-- libdovi 3.4.0 (MIT, from quietvoid's dovi_tool 2.3.4), converts Dolby Vision profile 7 metadata to 8.1. -->
+    <NativeDownload Include="libdovi">
+      <Url>https://github.com/quietvoid/dovi_tool/releases/download/2.3.4/libdovi-3.4.0-x86_64-pc-windows-msvc.zip</Url>
+      <Sha256>d3479f756c81cbb2b77dfeefd070caf06593eb30da10876915f3bd3e1ebcc2e3</Sha256>
+      <Unzip>true</Unzip>
+      <Files>dovi.dll</Files>
+      <OutputDir>dovi</OutputDir>
+    </NativeDownload>
+    <NativeDownload Include="libdovi-license">
+      <Url>https://raw.githubusercontent.com/quietvoid/dovi_tool/2.3.4/LICENSE</Url>
+      <Sha256>e9d76c149b1176de4aa0202cfb6a4a266a0c4cb71959f429d670c3a857f95e52</Sha256>
+      <Unzip>false</Unzip>
+      <SaveAs>LICENSE.txt</SaveAs>
+      <Files>LICENSE.txt</Files>
+      <OutputDir>dovi</OutputDir>
+    </NativeDownload>
+  </ItemGroup>
+
+  <!-- Runs before the build decides what to copy, so the files are copied on the very first clean build too.
+       Visual Studio's design-time builds skip it, so opening the project never downloads anything. -->
+  <Target Name="AddNativeLibraries" BeforeTargets="ResolveReferences;AssignTargetPaths"
+          DependsOnTargets="_FetchNativeDownload" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Message Importance="high" Condition="'@(NativeDownload)' == ''"
+             Text="DV Player: FFmpeg and libdovi exist for x64 only, so this $(RuntimeIdentifier) build leaves them out." />
+  </Target>
+
+  <!-- Runs once per NativeDownload item (target batching on Outputs). -->
+  <Target Name="_FetchNativeDownload" Outputs="%(NativeDownload.Identity)" Condition="'@(NativeDownload)' != ''">
+    <PropertyGroup>
+      <_NativeDir>$(NativeCacheDir)%(NativeDownload.Identity)\</_NativeDir>
+      <_NativeStamp>$(_NativeDir)stamp.txt</_NativeStamp>
+      <_NativeUrl>%(NativeDownload.Url)</_NativeUrl>
+      <_NativeExpected>%(NativeDownload.Sha256)</_NativeExpected>
+      <_NativeFileName>%(NativeDownload.SaveAs)</_NativeFileName>
+      <_NativeFileName Condition="'$(_NativeFileName)' == ''">$([System.IO.Path]::GetFileName('$(_NativeUrl)'))</_NativeFileName>
+      <_NativeDownloaded>$(_NativeDir)download\$(_NativeFileName)</_NativeDownloaded>
+      <_NativeOutputDir>%(NativeDownload.OutputDir)</_NativeOutputDir>
+      <_NativeStampHash />
+      <_NativeActual />
+    </PropertyGroup>
+    <ReadLinesFromFile File="$(_NativeStamp)" Condition="Exists('$(_NativeStamp)')">
+      <Output TaskParameter="Lines" PropertyName="_NativeStampHash" />
+    </ReadLinesFromFile>
+    <PropertyGroup>
+      <!-- Download when there is no stamp, or when Sha256 changed since the last download. -->
+      <_NativeFetch>false</_NativeFetch>
+      <_NativeFetch Condition="'$(_NativeStampHash)' != '$(_NativeExpected)'">true</_NativeFetch>
+    </PropertyGroup>
+
+    <RemoveDir Directories="$(_NativeDir)" Condition="$(_NativeFetch)" />
+    <Message Importance="high" Text="Downloading $(_NativeUrl)" Condition="$(_NativeFetch)" />
+    <DownloadFile SourceUrl="$(_NativeUrl)" DestinationFolder="$(_NativeDir)download"
+                  DestinationFileName="$(_NativeFileName)" Retries="3" RetryDelayMilliseconds="2000"
+                  Condition="$(_NativeFetch)" />
+    <GetFileHash Files="$(_NativeDownloaded)" Algorithm="SHA256" Condition="$(_NativeFetch)">
+      <Output TaskParameter="Hash" PropertyName="_NativeActual" />
+    </GetFileHash>
+    <Delete Files="$(_NativeDownloaded)" Condition="$(_NativeFetch) and '$(_NativeActual)' != '$(_NativeExpected)'" />
+    <Error Condition="$(_NativeFetch) and '$(_NativeActual)' != '$(_NativeExpected)'"
+           Text="$(_NativeUrl) has SHA-256 $(_NativeActual), but NativeDeps.targets expects $(_NativeExpected). The file may have been replaced or corrupted on the way; if the new version is intended, put its hash into NativeDeps.targets." />
+    <Unzip SourceFiles="$(_NativeDownloaded)" DestinationFolder="$(_NativeDir)content"
+           Condition="$(_NativeFetch) and '%(NativeDownload.Unzip)' == 'true'" />
+    <Copy SourceFiles="$(_NativeDownloaded)" DestinationFolder="$(_NativeDir)content"
+          Condition="$(_NativeFetch) and '%(NativeDownload.Unzip)' != 'true'" />
+
+    <PropertyGroup>
+      <_NativeFiles>%(NativeDownload.Files)</_NativeFiles>
+    </PropertyGroup>
+    <ItemGroup>
+      <_NativeFileName Remove="@(_NativeFileName)" />
+      <_NativeFileName Include="$(_NativeFiles)" />
+      <_NativeFile Remove="@(_NativeFile)" />
+      <_NativeFile Include="@(_NativeFileName->'$(_NativeDir)content\%(Identity)')" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_NativeFile.Identity)')"
+           Text="$(_NativeUrl) doesn't contain %(_NativeFile.Filename)%(_NativeFile.Extension). Check Files in NativeDeps.targets." />
+    <WriteLinesToFile File="$(_NativeStamp)" Lines="$(_NativeExpected)" Overwrite="true" Condition="$(_NativeFetch)" />
+
+    <ItemGroup>
+      <None Include="@(_NativeFile)" Link="$(_NativeOutputDir)\%(Filename)%(Extension)"
+            CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
+    </ItemGroup>
+  </Target>
+</Project>
