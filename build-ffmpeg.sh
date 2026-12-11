@@ -1,6 +1,9 @@
 #!/bin/sh
-# Builds the small FFmpeg DV Player needs; build-ffmpeg.cmd runs this inside a Debian container, with the
-# repository mounted at /repo. Only what the audio converter uses is built: the DTS, TrueHD and MLP decoders,
+# Builds the small FFmpeg DV Player needs into ./ffmpeg. The FFmpeg workflow (.github/workflows/ffmpeg.yml) runs it
+# inside a Debian container with the repository mounted at /repo, and publishes the result as a release that the
+# build downloads (NativeDeps.targets). To run it by hand (needs Docker):
+#   docker run --rm -v "$PWD:/repo" debian:trixie-slim sh /repo/build-ffmpeg.sh
+# Only what the audio converter uses is built: the DTS, TrueHD and MLP decoders,
 # the FLAC, AAC and AC-3 encoders, and the resampler. LGPL (no --enable-gpl, no external libraries).
 set -eu
 VERSION=8.1.4

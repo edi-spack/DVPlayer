@@ -1,0 +1,42 @@
+# Builds the small FFmpeg DV Player loads (build-ffmpeg.sh) and publishes it as a release of this repository,
+# from which every build downloads it (NativeDeps.targets). Start it by pushing a tag ffmpeg-<version> that matches
+# VERSION in build-ffmpeg.sh, then put the zip's SHA-256 (printed in the log and in the release notes) into
+# NativeDeps.targets. The release is marked pre-release, so the player's updater and "Latest" ignore it.
+name: FFmpeg
+
+on:
+  push:
+    tags: ['ffmpeg-*']
+
+permissions:
+  contents: write # to create the release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the tag against build-ffmpeg.sh
+        run: |
+          version=$(sed -n 's/^VERSION=//p' build-ffmpeg.sh)
+          if [ "$GITHUB_REF_NAME" != "ffmpeg-$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match VERSION=$version in build-ffmpeg.sh"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build FFmpeg
+        run: docker run --rm -v "$PWD:/repo" debian:trixie-slim sh /repo/build-ffmpeg.sh
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="ffmpeg-$VERSION-win-x64.zip"
+          (cd ffmpeg && zip -9 "../$zip" *)
+          hash=$(sha256sum "$zip" | cut -d' ' -f1)
+          echo "SHA-256 of $zip: $hash"
+          gh release create "$GITHUB_REF_NAME" "$zip" --prerelease --latest=false \
+            --title "FFmpeg $VERSION for DV Player (build dependency)" \
+            --notes "FFmpeg $VERSION built by build-ffmpeg.sh (LGPL; source: https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz), with only what DV Player's audio converter uses. Downloaded by the build (NativeDeps.targets); not a DV Player release. SHA-256: $hash"
