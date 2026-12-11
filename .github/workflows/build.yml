@@ -52,12 +52,12 @@ jobs:
 
       # The same as build-installer.cmd.
       - name: Pack the installer
-        run: dotnet vpk pack --runtime win-x64 --packId DVPlayerApp --packTitle "DV Player" --packVersion "${{ steps.version.outputs.version }}" --packDir publish --mainExe DVPlayer.exe --icon Assets\DVPlayer.ico --outputDir releases
+        run: dotnet vpk pack --runtime win-x64 --packId DVPlayer --packTitle "DV Player" --packVersion "${{ steps.version.outputs.version }}" --packDir publish --mainExe DVPlayer.exe --icon Assets\DVPlayer.ico --outputDir releases
 
       - uses: actions/upload-artifact@v7
         with:
           name: DVPlayer-${{ steps.version.outputs.version }}-Setup
-          path: releases/DVPlayerApp-win-Setup.exe
+          path: releases/DVPlayer-win-Setup.exe
           retention-days: 14
 
       - name: Publish the release

@@ -22,11 +22,11 @@ them again. Both exist for x64 only; an arm64 build leaves them out.
 
 ## Installer
 `build-installer.cmd` builds the player and packs it with [Velopack](https://velopack.io) (MIT) into
-`releases\DVPlayerApp-win-Setup.exe` (79 MB); `releases\DVPlayerApp-win-Portable.zip` is the same without installing.
-Setup installs for the current user, without an admin prompt, into `%LocalAppData%\DVPlayerApp`, adds Start menu and
+`releases\DVPlayer-win-Setup.exe` (79 MB); `releases\DVPlayer-win-Portable.zip` is the same without installing.
+Setup installs for the current user, without an admin prompt, into `%LocalAppData%\DVPlayer`, adds Start menu and
 desktop shortcuts, and adds DV Player to "Open with" and to Settings > Apps > Default apps for .mkv, .mp4, .m4v, .mov,
 .ts and .m2ts (it never makes itself the default player). Uninstall it from Settings > Apps; that removes those entries
-too. The settings in `%LocalAppData%\DVPlayer` stay. The installer isn't signed, so Windows SmartScreen asks once:
+too. The settings in `%AppData%\DVPlayer` stay. The installer isn't signed, so Windows SmartScreen asks once:
 *More info* > *Run anyway*.
 
 ## Releases and updates
@@ -35,7 +35,7 @@ The Build workflow (`.github/workflows/build.yml`) builds the player and the ins
 1. raise `<Version>` in `DVPlayer.csproj` and push it to `main`;
 2. tag that commit and push the tag: `git tag v2.0.2` and `git push origin v2.0.2` (the tag must be `v` + the version).
 
-The workflow then publishes `DVPlayerApp-win-Setup.exe`, the portable zip and Velopack's update packages (a full one
+The workflow then publishes `DVPlayer-win-Setup.exe`, the portable zip and Velopack's update packages (a full one
 and a small delta against the previous release) as the GitHub release `v2.0.2`. An installed player checks the
 releases at startup, downloads a newer version in the background and installs it when it is closed, so the next start
 runs the new version (`Updates.cs`). A copy run from `publish\` never updates; `DVPLAYER_UPDATES=0` turns updates off.
@@ -152,7 +152,7 @@ into PCM, and logs the answer. In a remuxed MKV such tracks are converted with F
 - The format is chosen in the box next to the audio track list, which appears when a file has such tracks:
   **FLAC** (lossless, up to 7.1, the default), **AAC** (384 kb/s for 5.1) or **AC-3** (Dolby Digital, 640 kb/s).
   AAC and AC-3 carry at most 5.1; 7.1 is downmixed. Changing it reopens the file at the same position, with the same
-  audio and subtitle tracks; the choice is saved in `%LOCALAPPDATA%\DVPlayer\settings.txt`.
+  audio and subtitle tracks; the choice is saved in `%APPDATA%\DVPlayer\settings.txt`.
 - Windows reads every audio track's data while playing (its reads span all tracks of a fragment), so every
   converted track is converted, not just the one playing. That costs a little CPU per track.
 - Matroska timestamps are only rounded to the millisecond, and on Blu-ray rips they wobble by about a TrueHD frame,

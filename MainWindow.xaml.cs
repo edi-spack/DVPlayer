@@ -350,8 +350,9 @@ public sealed partial class MainWindow : Window
 
     // ------------------------------------------------------------------ audio conversion format
 
+    // In %AppData%, not %LocalAppData%\DVPlayer: that is the install folder, which uninstalling deletes.
     private static string SettingsPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DVPlayer", "settings.txt");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DVPlayer", "settings.txt");
 
     private static AudioTarget LoadAudioTarget()
     {
