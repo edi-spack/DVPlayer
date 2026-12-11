@@ -54,6 +54,10 @@
     </PropertyGroup>
     <ItemGroup>
       <MicrosoftWindowsAppSDKFilesExcluded Include="$(_Msix)onnxruntime*.dll;$(_Msix)DirectML.dll;$(_Msix)NPUDetect.dll;$(_Msix)workloads*.json;$(_Msix)Microsoft.Windows.AI.*;$(_Msix)Microsoft.Windows.Workloads*;$(_Msix)Microsoft.Windows.Private.Workloads*;$(_Msix)Microsoft.Windows.Widgets.*;$(_Msix)Microsoft.Windows.*Vision*;$(_Msix)Microsoft.Windows.SemanticSearch.*" />
+      <!-- WinUI's own control text (menus, tooltips) in 86 languages, one folder each. The player's text is English only,
+           so only en-us is kept; WinUI falls back to it. Windows looks for these next to Microsoft.ui.xaml.dll, so they
+           can't be moved into a subfolder. -->
+      <MicrosoftWindowsAppSDKFilesExcluded Include="$(_Msix)*.mui" Exclude="$(_Msix)en-us\*.mui" />
     </ItemGroup>
   </Target>
 
