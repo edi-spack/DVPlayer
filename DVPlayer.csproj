@@ -26,7 +26,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <Version>2.0.1</Version>
+    <Version>2.0.2</Version>
     <Product>DV Player</Product>
     <Copyright>MIT License</Copyright>
   </PropertyGroup>
