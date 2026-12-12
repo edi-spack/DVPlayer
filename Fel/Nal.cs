@@ -5,6 +5,7 @@ internal static class Nal
 {
     public const int Rpu = 62;             // UNSPEC62: the Dolby Vision RPU
     public const int EnhancementLayer = 63; // UNSPEC63: wraps one NAL unit of the enhancement layer
+    public const int PrefixSei = 39;
 
     public static int Type(byte header0) => (header0 >> 1) & 63;
 

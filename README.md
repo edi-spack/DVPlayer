@@ -67,7 +67,7 @@ a panel above the bar. The window can be made as narrow as 600 pixels (at 100 % 
 | Previous / next video in the folder | ⏮ / ⏭ buttons | Ctrl+B / Ctrl+F, media keys |
 | Seek | click or drag the bar | |
 | Audio track, and the format DTS / TrueHD are converted to | ♫ button | |
-| What happens to Dolby Vision profile 7 (convert to 8.1, or compose in DV Player) | video button | |
+| What happens to Dolby Vision profile 7 (convert to 8.1, or compose in DV Player), and whether DV Player shows HDR10+ videos | video button | |
 | Subtitle track (embedded or loaded), load a subtitle file, subtitle offset (+ = later) | subtitles button, or drag the file onto the window | `[` / `]` (offset ±0.1 s) |
 | Volume, mute | speaker button (or the mouse wheel over it) | Up / Down, M |
 | Fullscreen | fullscreen button or double-click video | F / F11, Esc to leave |
@@ -182,6 +182,26 @@ LibreELEC "Hades" fork (whose libplacebo patch composes the same way), without u
 - Not done: output to the TV as Dolby Vision (TV-led, as Hades does on Linux by sending the Dolby Vision tunnel over
   HDMI). Windows has no API for the HDMI metadata (VSIF) or a bit-exact path to the TV.
 
+## HDR10+: tone mapped scene by scene
+Windows plays HDR10+ as HDR10: it ignores the metadata of each scene and tone maps the whole film from the static
+HDR10 metadata (mastering display, MaxCLL). DV Player can show an HDR10+ video itself, the same way it shows a composed
+profile 7 file, and use the HDR10+ metadata (SMPTE ST 2094-40, in the HEVC SEI of every frame):
+- The video button chooses: **Use it** (the default) or **Windows**. The choice is kept in `settings.txt`
+  (`hdr10plus=dvplayer|windows`); changing it reopens the file. `DVPLAYER_HDR10PLUS=dvplayer|windows` overrides it.
+  It applies to HEVC MKV and MP4 files whose first frames carry HDR10+ and that are not Dolby Vision (Windows shows
+  Dolby Vision itself), with an audio track (whose clock drives the picture); otherwise Windows plays the file.
+- A scene that fits the display (its peak, the largest of MaxSCL, at or below the display's peak) is shown as
+  mastered. A brighter scene with a tone mapping curve (knee point and Bézier anchors, made for a display of
+  `targeted_system_display_maximum_luminance`) is mapped with that curve on maxRGB, as annex B.4 of the standard
+  describes, when the display is at most half again as bright as the one targeted; what is still above the display's
+  peak is then brought down with ITU-R BT.2390. Otherwise BT.2390 maps the scene's peak (not the film's) to the
+  display's. The standard leaves fitting the curve to another display to the player; this is DV Player's choice.
+- The info dialog shows the current scene's metadata and the tone mapping in use; `DVPLAYER_LOG=1` logs each change.
+- Tested: the HDR10+ parser reads the same values as FFmpeg's on a synthetic file (four scenes: with and without a
+  curve, 2 to 9 anchors, two processing windows); the shader's curve and tone mapping match a CPU model to within
+  1/30 of a 10-bit code; the synthetic file plays in MKV and MP4 with every picture's metadata used and each scene's
+  tone mapping switching on time. No real HDR10+ film was tried.
+
 ## Audio conversion
 Windows has no DTS or TrueHD decoder (it only has "IEC-61937 converters" that pass the bitstream to an AV receiver
 over HDMI / S/PDIF). DV Player checks this on each PC: it asks Media Foundation for a decoder that turns the format
@@ -229,7 +249,8 @@ The ⓘ button (or I) opens three columns:
 - **Windows:** what Windows is doing with the video. Windows' playback API does not report Dolby Vision, so the
   player shows "Dolby Vision active" when the file is a DV MP4 (or a remuxed DV MKV) and Windows has loaded its
   Dolby Vision plugin; for DV in an MKV played directly it names the base layer that is shown instead.
-- "Dolby Vision profile 7 (FEL) composed by DV Player, shown as HDR10" while DV Player composes the picture itself.
+- "Dolby Vision profile 7 (FEL) composed by DV Player, shown as HDR10" while DV Player composes the picture itself,
+  and "HDR10+ rendered by DV Player, tone mapped scene by scene" while it shows an HDR10+ video.
 - "MKV remuxed to MP4 by DV Player" is shown while an MKV plays through the remuxer, and "Audio: TrueHD → FLAC"
   (for example) while a converted track plays.
 
@@ -241,7 +262,7 @@ The ⓘ button (or I) opens three columns:
 - Subtitles are drawn by the app as XAML elements over the video, so an offset can be applied: embedded text
   tracks and image tracks (PGS / VobSub, which Windows decodes into bitmaps) via `TimedMetadataTrack`, and
   external subtitle files parsed by the app. Text subtitles are shown on a translucent box (WinUI has no text outline).
-- Dolby Vision profile 7 composed by DV Player (`Fel\`): Vortice (Direct3D 11, DXGI, the shader compiler, Media
+- Dolby Vision profile 7 composed, and HDR10+ shown, by DV Player (`Fel\`): Vortice (Direct3D 11, DXGI, the shader compiler, Media
   Foundation) for the decoders, the compute shaders (`Composer.hlsl`) and the swap chain (`Present.hlsl`).
 - Diagnostics: set the environment variable `DVPLAYER_LOG=1` to write `%TEMP%\DVPlayer.log`.
   `DVPLAYER_FEL_DUMP=<folder>` writes the composed planes of the first three pictures of a composed profile 7 file.
@@ -254,7 +275,7 @@ The ⓘ button (or I) opens three columns:
   no DTS decoder, although it reports the track as supported. Such tracks are labelled "(no sound: Windows can't
   decode DTS)". Media Player has the same problem. In remuxed MKV files they are converted (see above).
 - Other audio codecs Windows can't decode show as "(unsupported)".
-- Composed profile 7: after a seek the picture catches up from the key frame before the target while the sound already
+- Composed profile 7 and HDR10+ shown by DV Player: after a seek the picture catches up from the key frame before the target while the sound already
   plays (a fraction of a second); the subtitle and audio offsets work as usual.
 
 ## Licence

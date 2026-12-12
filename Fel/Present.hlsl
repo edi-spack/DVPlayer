@@ -1,6 +1,8 @@
 // Draws the composed picture (R'G'B', PQ, BT.2020) into the swap chain: scaled (bicubic Catmull-Rom), tone mapped
 // to the display with the BT.2390 EETF when the picture is brighter than the display can show, and written either as
 // HDR10 (PQ, BT.2020: the swap chain's colour space is G2084_P2020) or, when Windows HDR is off, as SDR (sRGB, BT.709).
+// An HDR10+ scene with a tone mapping curve (SMPTE ST 2094-40 8.7, annex B.4) is first mapped with that curve onto
+// the display it was made for; the EETF then maps that display's peak (SrcMaxPq) to this one's.
 
 cbuffer Params : register(b0)
 {
@@ -10,6 +12,14 @@ cbuffer Params : register(b0)
     float SrcMaxPq;
     float DstMaxPq;      // display peak (PQ); tone mapping only when below SrcMaxPq
     float Sdr;           // 1: write SDR (gamma 2.2, BT.709), with DstMaxPq the SDR white
+    float Curve;         // 1: apply the HDR10+ curve below
+    float SceneNits;     // the scene's peak, max(MaxSCL): s = 1 of the curve
+    float TargetNits;    // TargetedSystemDisplayMaximumLuminance: f(s) = 1
+    float KneeX;
+    float KneeY;
+    float Order;         // N: the number of anchors + 1
+    float2 Pad1;
+    float4 Anchors[4];   // P(k) at [k / 4][k % 4] for k = 1 .. N-1; P0 = 0, PN = 1
 };
 
 Texture2D<float4> Picture : register(t0);
@@ -63,6 +73,27 @@ float Eetf(float e)
     return e2 * range + SrcMinPq;
 }
 
+float Anchor(uint k, uint n)
+{
+    if (k == 0) return 0;
+    if (k >= n) return 1;
+    return Anchors[k >> 2][k & 3];
+}
+
+// ST 2094-40 equation (1) with the knee point: linear up to (KneeX, KneeY), then the Bézier curve of order N through
+// P0 .. PN, scaled into the rest of the square. Evaluated with de Casteljau's algorithm.
+float ToneCurve(float s)
+{
+    if (s <= KneeX) return KneeX > 0 ? s * KneeY / KneeX : KneeY;
+    float t = (s - KneeX) / (1 - KneeX);
+    uint n = (uint)Order;
+    float b[17];
+    [loop] for (uint k = 0; k <= n; k++) b[k] = Anchor(k, n);
+    [loop] for (uint r = 1; r <= n; r++)
+        [loop] for (uint i = 0; i <= n - r; i++) b[i] = lerp(b[i], b[i + 1], t);
+    return KneeY + (1 - KneeY) * b[0];
+}
+
 // Catmull-Rom with 9 bilinear taps (the usual 5-tap reduction kept simple).
 float3 SampleBicubic(float2 uv)
 {
@@ -91,10 +122,19 @@ float3 SampleBicubic(float2 uv)
 float4 Ps(VsOut i) : SV_Target
 {
     float3 pq = SampleBicubic(i.Uv);
+    bool curve = Curve > 0.5;
     bool map = DstMaxPq < SrcMaxPq;
-    if (!map && Sdr < 0.5) return float4(pq, 1);
+    if (!curve && !map && Sdr < 0.5) return float4(pq, 1);
 
     float3 nits = PqToNits(pq);
+    if (curve)
+    {
+        // Annex B.4: on maxRGB normalized to the scene's peak, components scaled by f(m) / m, at most 1 (the
+        // targeted display's peak).
+        float m = max(max(nits.r, nits.g), nits.b) / SceneNits;
+        if (m > 0)
+            nits = min(nits / SceneNits * (ToneCurve(min(m, 1)) / m), 1) * TargetNits;
+    }
     if (map)
     {
         // On the brightest component, so the hue stays: scale the linear light by what the EETF does to it.

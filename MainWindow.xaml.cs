@@ -70,6 +70,7 @@ public sealed partial class MainWindow : Window
     private Fel.FelSession? _fel;          // Dolby Vision profile 7 composed by DV Player (the MP4 then has no video)
     private string? _felError;             // why composing didn't start or stopped
     private Profile7Mode _p7Mode;
+    private bool _renderHdr10Plus;         // HDR10+ videos shown by DV Player with their per-scene metadata
     private AudioTarget _audioTarget = AudioTarget.Flac;
     private readonly ConcurrentQueue<(ulong Track, SubCue Cue)> _incomingRemuxCues = new();
     private readonly Dictionary<ulong, List<SubCue>> _remuxCues = new();
@@ -92,8 +93,10 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         _audioTarget = LoadAudioTarget();
         _p7Mode = LoadProfile7Mode();
+        _renderHdr10Plus = LoadHdr10PlusMode();
         SelectConvertItem();
         SelectProfile7Item();
+        SelectHdr10PlusItem();
         _hwnd = WindowNative.GetWindowHandle(this);
 
         // ---- window ----
@@ -307,11 +310,11 @@ public sealed partial class MainWindow : Window
         if ((ext is ".mkv" or ".mk3d" || MkvToMp4Stream.IsMp4(path)) && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
         {
             string reason = "";
-            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, _p7Mode, out reason));
+            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, _p7Mode, _renderHdr10Plus, out reason));
             if (remux is { ExternalVideo: true })
             {
-                // Dolby Vision profile 7 composed by DV Player: its decoders and composer must start, or the file is
-                // opened again with the usual conversion to 8.1.
+                // Dolby Vision profile 7 composed (or HDR10+ rendered) by DV Player: its decoders and composer must
+                // start, or the file is opened again the usual way (profile 7 converted to 8.1; HDR10+ to Windows).
                 var opened = remux;
                 try
                 {
@@ -320,10 +323,12 @@ public sealed partial class MainWindow : Window
                 }
                 catch (Exception ex)
                 {
-                    AppLog.Write($"fel: can't compose, converting to 8.1 instead: {ex}");
-                    _felError = $"DV Player can't compose profile 7 here ({ex.Message}); converted to 8.1 instead";
+                    bool hdr10Plus = remux.RendersHdr10Plus;
+                    AppLog.Write($"fel: can't {(hdr10Plus ? "render HDR10+, Windows plays it" : "compose, converting to 8.1")} instead: {ex}");
+                    _felError = hdr10Plus ? $"DV Player can't render HDR10+ here ({ex.Message}); Windows plays it as HDR10"
+                                          : $"DV Player can't compose profile 7 here ({ex.Message}); converted to 8.1 instead";
                     remux.Dispose();
-                    remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, Profile7Mode.Convert, out reason));
+                    remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, Profile7Mode.Convert, false, out reason));
                 }
             }
             if (remux != null)
@@ -373,7 +378,7 @@ public sealed partial class MainWindow : Window
         });
         FelPanel.Visibility = Visibility.Visible;
         fel.Start(FelPanel, _hwnd);
-        _videoInfo = $"composed by DV Player {fel.Width}×{fel.Height}";
+        _videoInfo = $"{(fel.DolbyVision ? "composed" : "rendered")} by DV Player {fel.Width}×{fel.Height}";
         LayoutSubtitles();
     }
 
@@ -403,6 +408,48 @@ public sealed partial class MainWindow : Window
         }
         catch { }
         return Profile7Mode.Auto;
+    }
+
+    private static bool LoadHdr10PlusMode()
+    {
+        // DVPLAYER_HDR10PLUS=dvplayer / windows overrides the setting.
+        string? forced = Environment.GetEnvironmentVariable("DVPLAYER_HDR10PLUS");
+        if (forced is "dvplayer" or "windows") return forced == "dvplayer";
+        try
+        {
+            foreach (var line in File.ReadAllLines(SettingsPath))
+                if (line.StartsWith("hdr10plus=", StringComparison.Ordinal)) return line[10..] != "windows";
+        }
+        catch { }
+        return true;
+    }
+
+    private void SelectHdr10PlusItem()
+    {
+        _updatingUi = true;
+        string tag = _renderHdr10Plus ? "dvplayer" : "windows";
+        foreach (var o in Hdr10PlusBox.Items)
+            if (o is ComboBoxItem { Tag: string t } item && t == tag) Hdr10PlusBox.SelectedItem = item;
+        _updatingUi = false;
+    }
+
+    private void OnHdr10PlusSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingUi || Hdr10PlusBox.SelectedItem is not ComboBoxItem { Tag: string tag }) return;
+        bool render = tag == "dvplayer";
+        if (render == _renderHdr10Plus) return;
+        _renderHdr10Plus = render;
+        SaveSettings();
+        // An HDR10+ file, or an MP4 Windows plays directly (which may be HDR10+: only read when this is on).
+        bool maybe = _remux?.Hdr10Plus == true || (_remux == null && MkvToMp4Stream.IsMp4(_path ?? ""));
+        if (_path != null && maybe && _fileDv == null && _item != null)
+        {
+            var session = _player.PlaybackSession;
+            var state = new ReopenState(session.Position, _item.AudioTracks.SelectedIndex, SubsList.SelectedItem as Choice, Offset,
+                                        session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening);
+            AppLog.Write($"HDR10+ {(render ? "rendered by DV Player" : "left to Windows")}; reopening at {state.Position}");
+            OpenMedia(_path, state);
+        }
     }
 
     private void SelectProfile7Item()
@@ -472,7 +519,8 @@ public sealed partial class MainWindow : Window
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
             File.WriteAllText(SettingsPath, $"convert={_audioTarget.ToString().ToLowerInvariant()}{Environment.NewLine}" +
-                                            $"dvp7={_p7Mode.ToString().ToLowerInvariant()}{Environment.NewLine}");
+                                            $"dvp7={_p7Mode.ToString().ToLowerInvariant()}{Environment.NewLine}" +
+                                            $"hdr10plus={(_renderHdr10Plus ? "dvplayer" : "windows")}{Environment.NewLine}");
         }
         catch (Exception ex) { AppLog.Write($"settings not saved: {ex.Message}"); }
     }
@@ -553,7 +601,8 @@ public sealed partial class MainWindow : Window
         if (_videoInfo.Length > 0) parts.Add("Windows: " + DescribeWindowsVideo());
         if (_remux != null) parts.Add(_remux.Container == "MP4" ? "MP4 remuxed by DV Player" : "MKV remuxed to MP4 by DV Player");
         if (_remux?.DolbyVisionConversion is { } dvc) parts.Add($"Dolby Vision {dvc}");
-        if (_fel != null) parts.Add($"Dolby Vision profile 7 ({_remux?.EnhancementLayer ?? "two layers"}) composed by DV Player, shown as HDR10");
+        if (_fel is { DolbyVision: true }) parts.Add($"Dolby Vision profile 7 ({_remux?.EnhancementLayer ?? "two layers"}) composed by DV Player, shown as HDR10");
+        else if (_fel != null) parts.Add("HDR10+ rendered by DV Player, tone mapped scene by scene");
         if (_felError != null) parts.Add(_felError);
         if (_remux is { ConvertedTracks.Count: > 0 } && _item != null)
         {
@@ -1674,7 +1723,16 @@ public sealed partial class MainWindow : Window
         v.Add("State", $"{session.PlaybackState}, {MediaInfo.Time(session.Position.TotalSeconds)} of {MediaInfo.Time(session.NaturalDuration.TotalSeconds)}");
         v.Add("Read from", _fel != null ? $"the {_remux?.Container} file, by DV Player (the in-memory MP4 Windows plays has only the audio)"
                          : _remux != null ? $"the in-memory MP4 DV Player builds from the {_remux.Container} file" : "the file, by Windows directly");
-        if (_fel is { } fel)
+        if (_fel is { DolbyVision: false } h10)
+        {
+            v.Add("Resolution", $"{h10.Width} × {h10.Height}");
+            v.Add("Decoder", $"{h10.Decoder}, Direct3D 11");
+            v.Add("Output", (h10.Hdr ? $"HDR10 swap chain (PQ, BT.2020), display peak {h10.DisplayNits:0} nits" : "SDR swap chain (Windows HDR is off)") +
+                            $"; tone mapping now: {h10.ToneMapping}");
+            if (h10.CurrentHdr10Plus is { } scene) v.Add("HDR10+ scene", scene.ToString());
+            v.Add("Pictures", h10.Statistics);
+        }
+        else if (_fel is { } fel)
         {
             v.Add("Resolution", $"{fel.Width} × {fel.Height}");
             v.Add("Decoders", $"{fel.Decoder}, one for the base layer and one for the enhancement layer, on one Direct3D 11 device");
@@ -1728,7 +1786,10 @@ public sealed partial class MainWindow : Window
                    .Add("Shown instead", _fileDv.BaseLayer);
         }
         else hdr.Add("Dolby Vision", "none in this file");
-        if (_hdrKind != null) hdr.Add("HDR video", _hdrKind + (_remux?.Hdr10Plus == true ? " (the file also carries HDR10+ metadata; Windows uses the static HDR10 metadata)" : ""));
+        if (_fel is { DolbyVision: false })
+            hdr.Add("HDR video", "HDR10+: DV Player tone maps each scene with its own HDR10+ metadata (SMPTE ST 2094-40) when the scene is brighter than the display")
+               .Add("Tone mapping now", _fel.ToneMapping);
+        else if (_hdrKind != null) hdr.Add("HDR video", _hdrKind + (_remux?.Hdr10Plus == true ? " (the file also carries HDR10+ metadata; Windows uses the static HDR10 metadata)" : ""));
         var display = HdrDisplay.StateForWindow(_hwnd);
         hdr.Add("Display", display switch
         {

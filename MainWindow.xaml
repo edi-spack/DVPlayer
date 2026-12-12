@@ -456,6 +456,17 @@
                                     <TextBlock Margin="0,6,0,0"
                                                Style="{StaticResource FlyoutNote}"
                                                Text="Windows can't use the enhancement layer. Converted to 8.1, it is dropped: nothing is lost with a minimal enhancement layer (MEL), but a full one (FEL) carries picture detail. Composed, DV Player decodes both layers and builds the picture as the Dolby Vision specification defines, then shows it as HDR10 with its own tone mapping instead of Windows' Dolby Vision processing. Changing this reopens the file at the same position." />
+                                    <TextBlock Margin="0,14,0,0" Style="{StaticResource FlyoutHeader}" Text="HDR10+ (per-scene metadata)" />
+                                    <ComboBox x:Name="Hdr10PlusBox"
+                                              HorizontalAlignment="Stretch"
+                                              SelectionChanged="OnHdr10PlusSelectionChanged"
+                                              AutomationProperties.Name="HDR10+">
+                                        <ComboBoxItem Content="Use it: DV Player shows the video" Tag="dvplayer" />
+                                        <ComboBoxItem Content="Windows (static HDR10 metadata only)" Tag="windows" />
+                                    </ComboBox>
+                                    <TextBlock Margin="0,6,0,0"
+                                               Style="{StaticResource FlyoutNote}"
+                                               Text="Windows ignores HDR10+ and tone maps the whole film from its static HDR10 metadata. DV Player can show the video itself and tone map each scene from its own HDR10+ metadata when the scene is brighter than your display; scenes that fit are shown as mastered. Needs an audio track. Dolby Vision files are not affected. Changing this reopens the file at the same position." />
                                 </StackPanel>
                             </Flyout>
                         </Button.Flyout>

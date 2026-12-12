@@ -98,10 +98,14 @@ internal sealed class MkvToMp4Stream : Stream
     public string? DolbyVisionConversion { get; private set; }
 
     /// <summary>
-    /// True when the MP4 has no video: the file is Dolby Vision profile 7 and DV Player composes base and enhancement
-    /// layer itself (Fel.FelSession), with Windows playing only the audio (its clock drives the picture).
+    /// True when the MP4 has no video: DV Player shows the picture itself (Fel.FelSession), with Windows playing only
+    /// the audio (its clock drives the picture). Either the file is Dolby Vision profile 7, whose base and
+    /// enhancement layer DV Player composes, or it is HDR10+, which DV Player tone maps with its per-scene metadata.
     /// </summary>
     public bool ExternalVideo => _externalVideo;
+
+    /// <summary>True when the video is left out of the MP4 because DV Player renders it with its HDR10+ metadata.</summary>
+    public bool RendersHdr10Plus { get; }
 
     /// <summary>The enhancement layer type of a profile 7 file ("FEL" / "MEL"), from the first RPU, else null.</summary>
     public string? EnhancementLayer { get; }
@@ -121,13 +125,15 @@ internal sealed class MkvToMp4Stream : Stream
 
     /// <summary>Opens the file for remuxing, or returns null (with the reason) if it can't be remuxed.</summary>
     public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, out string reason) =>
-        TryOpen(path, target, Profile7Mode.Convert, out reason);
+        TryOpen(path, target, Profile7Mode.Convert, false, out reason);
 
     /// <summary>
     /// Opens the file for remuxing, or returns null (with the reason) if it can't be remuxed. <paramref name="p7"/>
     /// decides what happens to Dolby Vision profile 7: converted to 8.1 for Windows, or composed by DV Player.
+    /// <paramref name="hdr10Plus"/>: an HDR10+ video (not Dolby Vision) is rendered by DV Player with its per-scene
+    /// metadata, instead of by Windows, which uses only the static HDR10 metadata.
     /// </summary>
-    public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, Profile7Mode p7, out string reason)
+    public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, Profile7Mode p7, bool hdr10Plus, out string reason)
     {
         IRemuxSource? mkv = null;
         try
@@ -135,17 +141,23 @@ internal sealed class MkvToMp4Stream : Stream
             if (IsMp4(path))
             {
                 // MP4 plays directly, except Dolby Vision profile 7, which Windows shows as HDR10: remuxed, it is
-                // converted to profile 8.1.
+                // converted to profile 8.1 (or composed by DV Player); and HDR10+, when DV Player renders it.
                 static bool Profile7(Mp4File f) =>
                     f.Tracks.FirstOrDefault(t => t.Type == MkvTrack.Video) is { DvConfig: { Length: >= 5 } dv } && dv[2] >> 1 == 7;
-                var mp4 = Mp4File.Open(path, Profile7);
+                static bool MaybeHdr10Plus(Mp4File f) =>
+                    f.Tracks.FirstOrDefault(t => t.Type == MkvTrack.Video) is { CodecId: "V_MPEGH/ISO/HEVC", DvConfig: null };
+                var mp4 = Mp4File.Open(path, f => Profile7(f) || (hdr10Plus && MaybeHdr10Plus(f)));
                 mkv = mp4;
-                if (!Profile7(mp4)) throw new NotSupportedException("not Dolby Vision profile 7, so Windows plays it directly");
-                if (Environment.GetEnvironmentVariable("DVPLAYER_DV_P7") == "keep" || !DolbyVisionConverter.Available)
-                    throw new NotSupportedException("profile 7 conversion is off or libdovi is missing");
+                if (Profile7(mp4))
+                {
+                    if (Environment.GetEnvironmentVariable("DVPLAYER_DV_P7") == "keep" || !DolbyVisionConverter.Available)
+                        throw new NotSupportedException("profile 7 conversion is off or libdovi is missing");
+                }
+                else if (!(hdr10Plus && MaybeHdr10Plus(mp4) && HasHdr10Plus(mp4, mp4.Tracks.First(t => t.Type == MkvTrack.Video))))
+                    throw new NotSupportedException("not Dolby Vision profile 7 or HDR10+, so Windows plays it directly");
             }
             else mkv = MkvFile.Open(path);
-            var stream = new MkvToMp4Stream(mkv, target, p7);
+            var stream = new MkvToMp4Stream(mkv, target, p7, hdr10Plus);
             reason = "";
             return stream;
         }
@@ -157,7 +169,22 @@ internal sealed class MkvToMp4Stream : Stream
         }
     }
 
-    private MkvToMp4Stream(IRemuxSource mkv, AudioTarget target, Profile7Mode p7)
+    /// <summary>True if the first frames of the HEVC track carry HDR10+ dynamic metadata.</summary>
+    private static bool HasHdr10Plus(IRemuxSource source, MkvTrack track)
+    {
+        if (track is not { CodecId: "V_MPEGH/ISO/HEVC", CodecPrivate: { Length: > 21 } hvcc }) return false;
+        int lengthSize = (hvcc[21] & 3) + 1, seen = 0;
+        for (int c = 0; c < source.Clusters.Count && seen < 48; c++)
+            foreach (var f in source.ReadFrames(c))
+            {
+                if (f.Track != track.Number) continue;
+                if (MediaInfo.HasHdr10Plus(f.Buffer.AsSpan(f.Offset, f.Length), lengthSize)) return true;
+                if (++seen >= 48) break;
+            }
+        return false;
+    }
+
+    private MkvToMp4Stream(IRemuxSource mkv, AudioTarget target, Profile7Mode p7, bool renderHdr10Plus)
     {
         _mkv = mkv;
         // Dolby Vision profile 7: which enhancement layer, and whether DV Player composes it. Composing needs an
@@ -174,6 +201,18 @@ internal sealed class MkvToMp4Stream : Stream
             _externalVideo = audio && Fel.DoviRpu.Available
                 && (p7 == Profile7Mode.Compose || (p7 == Profile7Mode.Auto && EnhancementLayer == "FEL"));
             if (!audio && p7 != Profile7Mode.Convert) AppLog.Write("profile 7: no audio track to drive the picture; converted to 8.1 instead");
+        }
+        // HDR10+ (HEVC, not Dolby Vision): Windows uses only the static HDR10 metadata; DV Player can render it with
+        // the metadata of each scene. Also needs an audio track for the clock.
+        if (p7Track is { CodecId: "V_MPEGH/ISO/HEVC" })
+        {
+            Hdr10Plus = HasHdr10Plus(mkv, p7Track);
+            if (Hdr10Plus && renderHdr10Plus && p7Track.DvConfig == null)
+            {
+                bool audio = mkv.Tracks.Any(t => t.Type == MkvTrack.Audio && t.Enabled && !t.Encrypted);
+                if (audio) _externalVideo = RendersHdr10Plus = true;
+                else AppLog.Write("HDR10+: no audio track to drive the picture; Windows plays it as HDR10");
+            }
         }
         ConversionTarget = target;
         ulong scale = mkv.TimestampScale;
@@ -216,9 +255,6 @@ internal sealed class MkvToMp4Stream : Stream
             }
         }
         if (!_tracks.Any(t => t.IsVideo)) throw new NotSupportedException("no HEVC or AVC video track");
-        if (_tracks[0].Mkv.CodecId == "V_MPEGH/ISO/HEVC")
-            Hdr10Plus = FramesOf(0).Where(f => f.Track == _tracks[0].Mkv.Number).Take(48)
-                                   .Any(f => MediaInfo.HasHdr10Plus(f.Data, _tracks[0].NalLengthSize));
         if (_tracks[0].DvProfile7To81)
             DolbyVisionConversion = $"profile 7{(EnhancementLayer != null ? $" ({EnhancementLayer})" : "")} → 8.1";
 
@@ -269,7 +305,8 @@ internal sealed class MkvToMp4Stream : Stream
             ? $", Dolby Vision profile {video0.DvConfig[2] >> 1} ({FourCC(video0.DvConfigType)})" +
               (DolbyVisionConversion != null ? $", converted from {DolbyVisionConversion}" : "")
             : "";
-        if (_externalVideo) dv += $", composed by DV Player ({EnhancementLayer ?? "enhancement layer"}), not in the MP4";
+        if (RendersHdr10Plus) dv += ", HDR10+ rendered by DV Player, not in the MP4";
+        else if (_externalVideo) dv += $", composed by DV Player ({EnhancementLayer ?? "enhancement layer"}), not in the MP4";
         Description = $"{video0.Entry}{dv}, {_tracks.Count - 1} audio, {subtitles.Count} text subtitle track(s)" +
                       (ConvertedTracks.Count > 0 ? $"; converted: {string.Join("; ", ConvertedTracks)}" : "");
         AppLog.Write($"remux: {Description}; timescale {_timescale}; {clusters.Count} clusters; " +
@@ -500,7 +537,8 @@ internal sealed class MkvToMp4Stream : Stream
         var m = video.Mkv;
         var v = new InfoSection($"Video (track #{m.Number})")
             .Add("Sample entry", video.Entry + (video.DvConfig != null ? $" with {FourCC(video.DvConfigType)}" : ""))
-            .Add("Frames", video.Omitted ? "not in the MP4: DV Player decodes both layers and composes the picture itself; Windows plays the audio"
+            .Add("Frames", RendersHdr10Plus ? "not in the MP4: DV Player decodes the video and tone maps it with its HDR10+ metadata; Windows plays the audio"
+                         : video.Omitted ? "not in the MP4: DV Player decodes both layers and composes the picture itself; Windows plays the audio"
                          : video.DvProfile7To81 ? "enhancement layer removed and RPU rewritten in every frame; the base layer is unchanged"
                                                 : "copied unchanged")
             .Add("Timing", "decode times and composition offsets computed from the presentation times");

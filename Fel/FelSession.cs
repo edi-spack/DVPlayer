@@ -19,6 +19,7 @@ internal sealed class FelFrame
     public LayerTexture? El;
     public required ComposerMetadata Composer;
     public DisplayMetadata? Display;
+    public Hdr10PlusMetadata? Hdr10Plus;
     public long Time; // 100 ns, playback time
 }
 
@@ -30,6 +31,8 @@ internal sealed class FelFrame
 ///   paired by time and queued;
 ///   a render thread takes the picture due at MediaPlayer's position, composes it on the GPU (GpuComposer), and
 ///   draws it into a swap chain shown by a SwapChainPanel, as HDR10 (or SDR when Windows HDR is off).
+/// An HDR10+ video (one layer, no RPU) goes the same way with one decoder: its picture is the base layer as it is,
+/// tone mapped with the HDR10+ metadata of each scene (SMPTE ST 2094-40) instead of the static HDR10 metadata.
 /// </summary>
 internal sealed class FelSession : IDisposable
 {
@@ -49,12 +52,16 @@ internal sealed class FelSession : IDisposable
     private readonly ID3D11DeviceContext _ctx;
     private readonly object _ctxLock = new();
     private readonly IMFDXGIDeviceManager _manager;
-    private readonly HevcDecoder _blDecoder, _elDecoder;
+    private readonly HevcDecoder _blDecoder;
+    private readonly HevcDecoder? _elDecoder; // Dolby Vision only
+    private readonly bool _dolbyVision;
+    private readonly DisplayMetadata _staticDisplay; // the track's HDR10 metadata, for pictures without an RPU
     private readonly GpuComposer _composer;
 
     // Reader thread state.
     private readonly Dictionary<long, LayerTexture> _pendingBl = new(), _pendingEl = new();
-    private readonly Dictionary<long, (ComposerMetadata Composer, DisplayMetadata? Display, bool HasEl)> _meta = new();
+    private readonly Dictionary<long, (ComposerMetadata Composer, DisplayMetadata? Display, Hdr10PlusMetadata? Hdr10Plus, bool HasEl)> _meta = new();
+    private Hdr10PlusMetadata? _lastHdr10Plus;
     private ComposerMetadata? _lastComposer;
     private static readonly ComposerMetadata BaseLayerOnly = ComposerMetadata.Identity();
     private DisplayMetadata? _lastDisplay;
@@ -74,11 +81,13 @@ internal sealed class FelSession : IDisposable
     private ID3D11UnorderedAccessView? _rgbUav;
     private ID3D11ShaderResourceView? _rgbSrv;
     private DisplayMetadata? _shownDisplay;
+    private Hdr10PlusMetadata? _shownHdr10Plus;
     private bool _haveFrame;
     private readonly ID3D11VertexShader _vs;
     private readonly ID3D11PixelShader _ps;
     private readonly ID3D11SamplerState _sampler;
     private readonly ID3D11Buffer _presentParams;
+    private const int PresentFloats = 32; // Present.hlsl's Params
     private IDXGIFactory2 _factory;
     private IDXGISwapChain1? _swapChain;
     private ID3D11RenderTargetView? _rtv;
@@ -91,7 +100,8 @@ internal sealed class FelSession : IDisposable
     private ColorSpaceType _colorSpace = ColorSpaceType.RgbFullG2084NoneP2020;
 
     // Statistics.
-    private long _shown, _dropped, _composeRefused;
+    private long _shown, _dropped, _composeRefused, _hdr10PlusFrames;
+    private string _toneMapping = "none";
     private string? _lastRefusal;
 
     /// <summary>Something went wrong that stops the picture (shown in the status line).</summary>
@@ -103,6 +113,12 @@ internal sealed class FelSession : IDisposable
     public double Aspect { get; }
     public string Decoder => $"{_blDecoder.Name} ({(_blDecoder.OutputFormat == HevcDecoder.FormatP010 ? "P010" : "NV12")})";
     public bool Hdr => _hdr;
+    /// <summary>False for an HDR10+ video (one layer, no RPU).</summary>
+    public bool DolbyVision => _dolbyVision;
+    /// <summary>The tone mapping of the picture shown last (for the info dialog).</summary>
+    public string ToneMapping => _toneMapping;
+    /// <summary>The HDR10+ metadata of the picture shown last, or null.</summary>
+    public Hdr10PlusMetadata? CurrentHdr10Plus => _shownHdr10Plus;
     public float DisplayNits => _displayNits;
 
     public string Statistics
@@ -111,6 +127,7 @@ internal sealed class FelSession : IDisposable
         {
             string s = $"{_shown:N0} pictures shown, {_dropped:N0} dropped (late)";
             if (_composeRefused > 0) s += $"; {_composeRefused:N0} shown as base layer only ({_lastRefusal})";
+            if (!_dolbyVision) s += $"; {_hdr10PlusFrames:N0} with HDR10+ metadata";
             return s;
         }
     }
@@ -119,6 +136,8 @@ internal sealed class FelSession : IDisposable
     {
         _clock = clock;
         _track = remux.VideoTrack;
+        _dolbyVision = !remux.RendersHdr10Plus;
+        _staticDisplay = StaticDisplay(_track);
         _shift = remux.Shift;
         _parameterSets = Nal.ParameterSets(_track.CodecPrivate);
         _chromaLocation = _parameterSets.Where(ps => ps.Length > 2 && Nal.Type(ps[0]) == 33).Select(Nal.ChromaLocation).FirstOrDefault();
@@ -149,14 +168,14 @@ internal sealed class FelSession : IDisposable
             _manager = MediaFactory.MFCreateDXGIDeviceManager();
             _manager.ResetDevice(_device);
             _blDecoder = new HevcDecoder(_manager, Width, Height, "base layer");
-            _elDecoder = new HevcDecoder(_manager, Math.Max(2, Width / 2), Math.Max(2, Height / 2), "enhancement layer");
+            if (_dolbyVision) _elDecoder = new HevcDecoder(_manager, Math.Max(2, Width / 2), Math.Max(2, Height / 2), "enhancement layer");
             _composer = new GpuComposer(_device);
 
             string source = GpuComposer.Shader("Present.hlsl");
             _vs = _device.CreateVertexShader(Compiler.Compile(source, "Vs", "Present.hlsl", "vs_5_0", ShaderFlags.OptimizationLevel3).Span);
             _ps = _device.CreatePixelShader(Compiler.Compile(source, "Ps", "Present.hlsl", "ps_5_0", ShaderFlags.OptimizationLevel3).Span);
             _sampler = _device.CreateSamplerState(new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Clamp));
-            _presentParams = _device.CreateBuffer(new BufferDescription(32, BindFlags.ConstantBuffer, ResourceUsage.Default));
+            _presentParams = _device.CreateBuffer(new BufferDescription(PresentFloats * 4, BindFlags.ConstantBuffer, ResourceUsage.Default));
             _factory = DXGI.CreateDXGIFactory2<IDXGIFactory2>(false);
         }
         catch
@@ -164,7 +183,7 @@ internal sealed class FelSession : IDisposable
             _source.Dispose();
             throw;
         }
-        AppLog.Write($"fel: {Width}x{Height}, chroma location {_chromaLocation}, decoder {_blDecoder.Name}, frame {_frameTicks / 1e4:F3} ms, shift {_shift}");
+        AppLog.Write($"fel: {(_dolbyVision ? "Dolby Vision profile 7" : "HDR10+")}, {Width}x{Height}, chroma location {_chromaLocation}, decoder {_blDecoder.Name}, frame {_frameTicks / 1e4:F3} ms, shift {_shift}");
     }
 
     // ---------------------------------------------------------------- UI thread
@@ -245,7 +264,7 @@ internal sealed class FelSession : IDisposable
                     if (cluster == _source.Clusters.Count)
                     {
                         _blDecoder.EndOfStream(OnBl);
-                        _elDecoder.EndOfStream(OnEl);
+                        _elDecoder?.EndOfStream(OnEl);
                         FlushUnpaired(long.MaxValue);
                         cluster++;
                     }
@@ -288,12 +307,13 @@ internal sealed class FelSession : IDisposable
     private int Restart(long target)
     {
         _blDecoder.Flush();
-        _elDecoder.Flush();
+        _elDecoder?.Flush();
         foreach (var t in _pendingBl.Values) Release(t);
         foreach (var t in _pendingEl.Values) Release(t);
         _pendingBl.Clear();
         _pendingEl.Clear();
         _meta.Clear();
+        _lastHdr10Plus = null;
         lock (_queue)
         {
             foreach (var f in _queue) { Release(f.Bl); if (f.El != null) Release(f.El); }
@@ -328,6 +348,7 @@ internal sealed class FelSession : IDisposable
         long time = ToTicks(f.Timestamp);
         ComposerMetadata? composer = null;
         DisplayMetadata? display = null;
+        Hdr10PlusMetadata? hdr10Plus = null;
         bool rpu = false, rpuSeen = false;
         if (f.Key)
             foreach (var ps in _parameterSets) { _blBytes.Write(StartCode); _blBytes.Write(ps); }
@@ -340,7 +361,7 @@ internal sealed class FelSession : IDisposable
                 rpu = DoviRpu.Parse(f.Buffer.AsSpan(off, len), out composer, out display, out _, out string error);
                 if (!rpu) Refused($"RPU: {error}");
             }
-            else if (type == Nal.EnhancementLayer)
+            else if (type == Nal.EnhancementLayer && _dolbyVision)
             {
                 if (len <= 2) continue;
                 _elBytes.Write(StartCode);
@@ -348,10 +369,13 @@ internal sealed class FelSession : IDisposable
             }
             else
             {
+                if (type == Nal.PrefixSei && !_dolbyVision) hdr10Plus ??= Hdr10PlusMetadata.FromSei(f.Buffer, off, len);
                 _blBytes.Write(StartCode);
                 _blBytes.Write(f.Buffer, off, len);
             }
         }
+        // A picture without HDR10+ metadata keeps that of the scene before it.
+        if (hdr10Plus != null) _lastHdr10Plus = hdr10Plus;
         if (rpu)
         {
             // use_prev_vdr_rpu_flag: the previous picture's composing metadata.
@@ -362,9 +386,9 @@ internal sealed class FelSession : IDisposable
         bool hasEl = _elBytes.Length > 0;
         // An RPU that can't be used: this picture is the base layer alone (not composed with another picture's mapping).
         var used = rpu ? composer : rpuSeen ? null : _lastComposer;
-        _meta[time] = (used ?? BaseLayerOnly, display ?? _lastDisplay, hasEl);
+        _meta[time] = (used ?? BaseLayerOnly, display ?? _lastDisplay, hdr10Plus ?? _lastHdr10Plus, hasEl);
         _blDecoder.Decode(_blBytes.GetBuffer(), (int)_blBytes.Length, time, OnBl);
-        if (hasEl) _elDecoder.Decode(_elBytes.GetBuffer(), (int)_elBytes.Length, time, OnEl);
+        if (hasEl) _elDecoder!.Decode(_elBytes.GetBuffer(), (int)_elBytes.Length, time, OnEl);
     }
 
     private void OnBl(DecodedPicture p) => Arrived(p, _pendingBl);
@@ -392,7 +416,7 @@ internal sealed class FelSession : IDisposable
         _pendingBl.Remove(time);
         if (el != null) _pendingEl.Remove(time);
         _meta.Remove(time);
-        Queue(new FelFrame { Bl = bl, El = el, Composer = meta.Composer, Display = meta.Display, Time = time });
+        Queue(new FelFrame { Bl = bl, El = el, Composer = meta.Composer, Display = meta.Display, Hdr10Plus = meta.Hdr10Plus, Time = time });
         // Pictures before this one that never got their enhancement layer: shown without it.
         FlushUnpaired(time);
     }
@@ -405,7 +429,7 @@ internal sealed class FelSession : IDisposable
             _pendingBl.Remove(t);
             _pendingEl.Remove(t, out var el);
             _meta.Remove(t, out var meta);
-            Queue(new FelFrame { Bl = bl, El = el, Composer = meta.Composer ?? _lastComposer ?? BaseLayerOnly, Display = meta.Display, Time = t });
+            Queue(new FelFrame { Bl = bl, El = el, Composer = meta.Composer ?? _lastComposer ?? BaseLayerOnly, Display = meta.Display, Hdr10Plus = meta.Hdr10Plus, Time = t });
         }
         foreach (var t in _pendingEl.Keys.Where(t => t < before && !_pendingBl.ContainsKey(t)).ToList())
         {
@@ -536,7 +560,7 @@ internal sealed class FelSession : IDisposable
                 _rgbUav = _device.CreateUnorderedAccessView(_rgb);
                 _rgbSrv = _device.CreateShaderResourceView(_rgb);
             }
-            if (f.Composer == BaseLayerOnly) _composeRefused++;
+            if (f.Composer == BaseLayerOnly && _dolbyVision) _composeRefused++;
             if (!_composer.Compose(_ctx, f.Bl, f.El, f.Composer, out var reason))
             {
                 _composeRefused++;
@@ -545,7 +569,9 @@ internal sealed class FelSession : IDisposable
             }
             if (DumpFolder != null && _dumped < 3) Dump(f.Time);
             _shownDisplay = f.Display ?? _shownDisplay;
-            _composer.ToRgb(_ctx, _shownDisplay ?? DefaultDisplay, _rgbUav!, _chromaLocation);
+            if (f.Hdr10Plus != null) _hdr10PlusFrames++;
+            _shownHdr10Plus = f.Hdr10Plus ?? _shownHdr10Plus;
+            _composer.ToRgb(_ctx, _shownDisplay ?? _staticDisplay, _rgbUav!, _chromaLocation);
         }
         Release(f.Bl);
         if (f.El != null) Release(f.El);
@@ -590,6 +616,24 @@ internal sealed class FelSession : IDisposable
         YccOffsets = new[] { 0.0625, 0.5, 0.5 },
         SourceMinPq = 62, SourceMaxPq = 3079,
     };
+
+    /// <summary>The track's own HDR10 metadata (mastering display, MaxCLL) on BT.2020 limited range.</summary>
+    private static DisplayMetadata StaticDisplay(MkvTrack t)
+    {
+        var d = new DisplayMetadata
+        {
+            YccToRgb = DefaultDisplay.YccToRgb, YccOffsets = DefaultDisplay.YccOffsets,
+            SourceMinPq = DefaultDisplay.SourceMinPq, SourceMaxPq = DefaultDisplay.SourceMaxPq,
+            MaxCll = t.MaxCll is > 0 ? t.MaxCll : null,
+        };
+        if (t.Mastering is { } m && m[8] > 0)
+        {
+            d.MasteringMaxNits = (int)Math.Round(m[8]);
+            d.SourceMaxPq = (int)Math.Round(NitsToPq(m[8]) * 4095);
+            d.SourceMinPq = (int)Math.Round(NitsToPq(m[9]) * 4095);
+        }
+        return d;
+    }
 
     private void ApplyResize()
     {
@@ -655,7 +699,56 @@ internal sealed class FelSession : IDisposable
         return (float)Math.Pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
     }
 
-    private readonly float[] _presentData = new float[8];
+    private readonly float[] _presentData = new float[PresentFloats];
+
+    /// <summary>
+    /// The tone mapping of the picture shown: its peak and the display's, and for HDR10+ the scene's curve.
+    /// HDR10+ (SMPTE ST 2094-40): the scene's peak (MaxSCL) replaces the static one. Where the metadata has a
+    /// tone mapping curve (knee point and Bézier anchors, made for a display of TargetedSystemDisplayMaximumLuminance)
+    /// and this display is no more than half again as bright as that one, the curve maps the scene onto the targeted
+    /// display, and BT.2390 then brings what is left above this display's peak down (the standard leaves fitting the
+    /// curve to another display to the player). Otherwise BT.2390 maps the scene's peak to the display's.
+    /// </summary>
+    private void SetToneMapping(DisplayMetadata dm, Hdr10PlusMetadata? h)
+    {
+        float displayPq = _hdr ? NitsToPq(_displayNits) : NitsToPq(203);
+        float displayNits = _hdr ? _displayNits : 203;
+        // Source peak: the shot's (level 1), else the content's (level 6), else the mastering display's.
+        float srcMax = dm.L1Max is int l1 && l1 > 0 ? l1 / 4095f
+                     : dm.MaxCll is int cll && cll > 0 ? NitsToPq(cll)
+                     : dm.MasteringMaxNits is int mm && mm > 0 ? NitsToPq(mm)
+                     : dm.SourceMaxPq > 0 ? dm.SourceMaxPq / 4095f : NitsToPq(1000);
+        Array.Clear(_presentData, 8, PresentFloats - 8);
+        string mapping = srcMax > displayPq ? "BT.2390" : "none";
+        double scene = h?.ScenePeakNits ?? 0;
+        if (scene > 0)
+        {
+            srcMax = NitsToPq(scene);
+            mapping = srcMax > displayPq ? "BT.2390 from the HDR10+ scene peak" : "none (the scene fits the display)";
+            if (srcMax > displayPq && h!.HasCurve && h.TargetedDisplayNits < scene && displayNits <= 1.5 * h.TargetedDisplayNits)
+            {
+                _presentData[8] = 1;
+                _presentData[9] = (float)scene;
+                _presentData[10] = h.TargetedDisplayNits;
+                _presentData[11] = (float)h.KneeX;
+                _presentData[12] = (float)h.KneeY;
+                _presentData[13] = h.Anchors.Length + 1; // order of the Bézier curve
+                // P1 .. P(N-1); P0 = 0 and PN = 1 are implied.
+                for (int i = 0; i < h.Anchors.Length && i < 15; i++) _presentData[17 + i] = (float)h.Anchors[i];
+                srcMax = NitsToPq(h.TargetedDisplayNits);
+                mapping = $"HDR10+ curve to {h.TargetedDisplayNits} nits" + (srcMax > displayPq ? ", then BT.2390" : "");
+            }
+        }
+        float srcMin = dm.SourceMinPq / 4095f;
+        _presentData[0] = _rgb!.Description.Width;
+        _presentData[1] = _rgb.Description.Height;
+        _presentData[4] = Math.Min(srcMin, srcMax * 0.5f);
+        _presentData[5] = srcMax;
+        _presentData[6] = displayPq;
+        _presentData[7] = _hdr ? 0 : 1;
+        if (mapping != _toneMapping) AppLog.Write($"fel: tone mapping: {mapping}" + (h != null ? $" ({h})" : ""));
+        _toneMapping = mapping;
+    }
 
     private void Draw()
     {
@@ -677,19 +770,7 @@ internal sealed class FelSession : IDisposable
             _ctx.ClearRenderTargetView(_rtv, new Color4(0, 0, 0, 1));
             if (_haveFrame && _rgbSrv != null)
             {
-                var dm = _shownDisplay ?? DefaultDisplay;
-                // Source peak: the shot's (level 1), else the content's (level 6), else the mastering display's.
-                float srcMax = dm.L1Max is int l1 && l1 > 0 ? l1 / 4095f
-                             : dm.MaxCll is int cll && cll > 0 ? NitsToPq(cll)
-                             : dm.MasteringMaxNits is int mm && mm > 0 ? NitsToPq(mm)
-                             : dm.SourceMaxPq > 0 ? dm.SourceMaxPq / 4095f : NitsToPq(1000);
-                float srcMin = dm.SourceMinPq / 4095f;
-                _presentData[0] = _rgb!.Description.Width;
-                _presentData[1] = _rgb.Description.Height;
-                _presentData[4] = Math.Min(srcMin, srcMax * 0.5f);
-                _presentData[5] = srcMax;
-                _presentData[6] = _hdr ? NitsToPq(_displayNits) : NitsToPq(203);
-                _presentData[7] = _hdr ? 0 : 1;
+                SetToneMapping(_shownDisplay ?? _staticDisplay, _shownHdr10Plus);
                 _ctx.UpdateSubresource(_presentData, _presentParams);
 
                 // Letterboxed into the swap chain at the picture's aspect ratio.
@@ -727,7 +808,7 @@ internal sealed class FelSession : IDisposable
         foreach (var t in _pendingBl.Values.Concat(_pendingEl.Values)) t.Dispose();
         foreach (var t in _pool) t.Dispose();
         _blDecoder.Dispose();
-        _elDecoder.Dispose();
+        _elDecoder?.Dispose();
         _composer.Dispose();
         _rgbSrv?.Dispose(); _rgbUav?.Dispose(); _rgb?.Dispose();
         _rtv?.Dispose();
