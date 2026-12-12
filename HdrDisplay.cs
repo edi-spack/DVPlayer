@@ -45,8 +45,29 @@ internal static class HdrDisplay
         }
     }
 
+    /// <summary>The exact refresh rate of a display (e.g. 24000/1001 Hz), from its active path; null if unknown.</summary>
+    public static double? ExactRefreshRate(string gdiDeviceName)
+    {
+        try
+        {
+            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out uint pathCount, out uint modeCount) != 0) return null;
+            var paths = new PathInfo[pathCount];
+            var modes = new ModeInfo[modeCount];
+            if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero) != 0) return null;
+            for (int i = 0; i < pathCount; i++)
+            {
+                var name = new SourceDeviceName { Header = Header(GET_SOURCE_NAME, Marshal.SizeOf<SourceDeviceName>(), paths[i].SourceAdapter, paths[i].SourceId) };
+                if (DisplayConfigGetDeviceInfo(ref name) != 0) continue;
+                if (!string.Equals(name.ViewGdiDeviceName, gdiDeviceName, StringComparison.OrdinalIgnoreCase)) continue;
+                return paths[i].RefreshDen > 0 ? paths[i].RefreshNum / (double)paths[i].RefreshDen : null;
+            }
+        }
+        catch (Exception ex) { AppLog.Write($"refresh rate unknown: {ex.Message}"); }
+        return null;
+    }
+
     /// <summary>The GDI device name of the monitor that shows most of the window.</summary>
-    private static string? DeviceNameForWindow(IntPtr hwnd)
+    public static string? DeviceNameForWindow(IntPtr hwnd)
     {
         var monitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
         var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };

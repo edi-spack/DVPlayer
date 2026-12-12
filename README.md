@@ -67,7 +67,7 @@ a panel above the bar. The window can be made as narrow as 600 pixels (at 100 % 
 | Previous / next video in the folder | ⏮ / ⏭ buttons | Ctrl+B / Ctrl+F, media keys |
 | Seek | click or drag the bar | |
 | Audio track, and the format DTS / TrueHD are converted to | ♫ button | |
-| What happens to Dolby Vision profile 7 (convert to 8.1, or compose in DV Player), and whether DV Player shows HDR10+ videos | video button | |
+| What happens to Dolby Vision profile 7 (convert to 8.1, or compose in DV Player), whether DV Player shows HDR10+ videos, refresh rate matching | video button | |
 | Subtitle track (embedded or loaded), load a subtitle file, subtitle offset (+ = later) | subtitles button, or drag the file onto the window | `[` / `]` (offset ±0.1 s) |
 | Volume, mute | speaker button (or the mouse wheel over it) | Up / Down, M |
 | Fullscreen | fullscreen button or double-click video | F / F11, Esc to leave |
@@ -201,6 +201,21 @@ profile 7 file, and use the HDR10+ metadata (SMPTE ST 2094-40, in the HEVC SEI o
   curve, 2 to 9 anchors, two processing windows); the shader's curve and tone mapping match a CPU model to within
   1/30 of a 10-bit code; the synthetic file plays in MKV and MP4 with every picture's metadata used and each scene's
   tone mapping switching on time. No real HDR10+ film was tried.
+
+## Refresh rate in full screen
+In full screen, DV Player sets the display's refresh rate so that every picture is shown for the same time, and puts
+the desktop's rate back when you leave full screen or close the player. On a 60 Hz display a 23.976 fps film otherwise
+judders (pictures alternately shown 2 and 3 times).
+- The video button turns it on (the default) or off; kept in `settings.txt` (`refresh=match|desktop`).
+- The rate: nothing changes if the display's current rate is already a whole multiple of the frame rate (exactly, as
+  Windows' display configuration reports it: 23.976 Hz is not 24 Hz). Otherwise the smallest multiple the display
+  offers at its current resolution (23.976 fps → 23.976 Hz, 47.952 Hz or 119.88 Hz; 25 fps → 25, 50 or 100 Hz). If it
+  offers none, a multiple 0.1% off (120 Hz for 23.976 fps: one picture repeated about every 40 seconds), unless the
+  current rate already is one; else the rate is left alone. Variable or unusual frame rates are left alone.
+- The change is temporary (`ChangeDisplaySettingsEx` with `CDS_FULLSCREEN`, not saved); the screen may go black for a
+  moment while the display switches. The info dialog says what was done; `DVPLAYER_LOG=1` logs it.
+- Tested: the choice on typical TV and monitor mode lists, and the switch and restore on a 240 Hz display put at 60 Hz
+  (24 and 23.976 fps both switched to 240 Hz and back).
 
 ## Audio conversion
 Windows has no DTS or TrueHD decoder (it only has "IEC-61937 converters" that pass the bitstream to an AV receiver

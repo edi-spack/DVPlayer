@@ -456,6 +456,14 @@
                                     <TextBlock Margin="0,6,0,0"
                                                Style="{StaticResource FlyoutNote}"
                                                Text="Windows can't use the enhancement layer. Converted to 8.1, it is dropped: nothing is lost with a minimal enhancement layer (MEL), but a full one (FEL) carries picture detail. Composed, DV Player decodes both layers and builds the picture as the Dolby Vision specification defines, then shows it as HDR10 with its own tone mapping instead of Windows' Dolby Vision processing. Changing this reopens the file at the same position." />
+                                    <TextBlock Margin="0,14,0,0" Style="{StaticResource FlyoutHeader}" Text="Refresh rate" />
+                                    <ToggleSwitch x:Name="RefreshSwitch"
+                                                  OnContent="Match the video in full screen"
+                                                  OffContent="Keep the desktop's rate"
+                                                  Toggled="OnRefreshToggled"
+                                                  AutomationProperties.Name="Match the display's refresh rate to the video in full screen" />
+                                    <TextBlock Style="{StaticResource FlyoutNote}"
+                                               Text="In full screen, the display switches to a refresh rate that shows every picture for the same time (23.976 fps at 23.976 Hz or a multiple of it, 25 fps at 50 Hz), and back when you leave full screen. The screen may go black for a moment while it switches." />
                                     <TextBlock Margin="0,14,0,0" Style="{StaticResource FlyoutHeader}" Text="HDR10+ (per-scene metadata)" />
                                     <ComboBox x:Name="Hdr10PlusBox"
                                               HorizontalAlignment="Stretch"

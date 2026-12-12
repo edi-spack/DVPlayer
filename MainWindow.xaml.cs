@@ -71,6 +71,7 @@ public sealed partial class MainWindow : Window
     private string? _felError;             // why composing didn't start or stopped
     private Profile7Mode _p7Mode;
     private bool _renderHdr10Plus;         // HDR10+ videos shown by DV Player with their per-scene metadata
+    private bool _matchRefresh;            // full screen: the display's refresh rate matched to the video
     private AudioTarget _audioTarget = AudioTarget.Flac;
     private readonly ConcurrentQueue<(ulong Track, SubCue Cue)> _incomingRemuxCues = new();
     private readonly Dictionary<ulong, List<SubCue>> _remuxCues = new();
@@ -94,9 +95,13 @@ public sealed partial class MainWindow : Window
         _audioTarget = LoadAudioTarget();
         _p7Mode = LoadProfile7Mode();
         _renderHdr10Plus = LoadHdr10PlusMode();
+        _matchRefresh = LoadSetting("refresh=") != "desktop";
         SelectConvertItem();
         SelectProfile7Item();
         SelectHdr10PlusItem();
+        _updatingUi = true;
+        RefreshSwitch.IsOn = _matchRefresh;
+        _updatingUi = false;
         _hwnd = WindowNative.GetWindowHandle(this);
 
         // ---- window ----
@@ -173,6 +178,7 @@ public sealed partial class MainWindow : Window
         _player.Source = null;
         Video.SetMediaPlayer(null);
         StopFel();
+        DisplayRefresh.Restore();
         _player.Dispose();
         _remux?.Dispose();
         Updates.InstallDownloadedOnExit();
@@ -410,6 +416,36 @@ public sealed partial class MainWindow : Window
         return Profile7Mode.Auto;
     }
 
+    // ------------------------------------------------------------------ refresh rate
+
+    /// <summary>In full screen, with a video open: the display's refresh rate set to fit the video (off the UI thread).</summary>
+    private void MatchRefreshRate()
+    {
+        if (!_fullscreen || !_matchRefresh || _path == null || KnownFrameRate() is not { } fps) return;
+        var hwnd = _hwnd;
+        Task.Run(() => AppLog.Write($"refresh rate: {DisplayRefresh.Match(hwnd, fps)}"));
+    }
+
+    private void OnRefreshToggled(object sender, RoutedEventArgs e)
+    {
+        if (_updatingUi || RefreshSwitch.IsOn == _matchRefresh) return;
+        _matchRefresh = RefreshSwitch.IsOn;
+        SaveSettings();
+        if (_matchRefresh) MatchRefreshRate();
+        else Task.Run(DisplayRefresh.Restore);
+    }
+
+    private static string? LoadSetting(string prefix)
+    {
+        try
+        {
+            foreach (var line in File.ReadAllLines(SettingsPath))
+                if (line.StartsWith(prefix, StringComparison.Ordinal)) return line[prefix.Length..];
+        }
+        catch { }
+        return null;
+    }
+
     private static bool LoadHdr10PlusMode()
     {
         // DVPLAYER_HDR10PLUS=dvplayer / windows overrides the setting.
@@ -492,6 +528,7 @@ public sealed partial class MainWindow : Window
                 if (item is Choice c && c == subs) { SubsList.SelectedItem = c; break; }
         _restore = null;
         RefreshVideoInfo();
+        MatchRefreshRate();
         LayoutSubtitles();
         UpdatePlayButton();
     }
@@ -520,7 +557,8 @@ public sealed partial class MainWindow : Window
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
             File.WriteAllText(SettingsPath, $"convert={_audioTarget.ToString().ToLowerInvariant()}{Environment.NewLine}" +
                                             $"dvp7={_p7Mode.ToString().ToLowerInvariant()}{Environment.NewLine}" +
-                                            $"hdr10plus={(_renderHdr10Plus ? "dvplayer" : "windows")}{Environment.NewLine}");
+                                            $"hdr10plus={(_renderHdr10Plus ? "dvplayer" : "windows")}{Environment.NewLine}" +
+                                            $"refresh={(_matchRefresh ? "match" : "desktop")}{Environment.NewLine}");
         }
         catch (Exception ex) { AppLog.Write($"settings not saved: {ex.Message}"); }
     }
@@ -1023,7 +1061,10 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>The video's frame rate (MicroDVD subtitles count frames); 23.976 if not known.</summary>
-    private double VideoFrameRate()
+    private double VideoFrameRate() => KnownFrameRate() ?? 24000 / 1001.0;
+
+    /// <summary>The video's frame rate: from the file (Matroska / MP4 track), else as Windows reports it; null if unknown.</summary>
+    private double? KnownFrameRate()
     {
         if (_remux?.Source.Tracks.FirstOrDefault(t => t.Type == Remux.MkvTrack.Video) is { DefaultDurationNs: > 0 } v) return 1e9 / v.DefaultDurationNs;
         try
@@ -1032,7 +1073,7 @@ public sealed partial class MainWindow : Window
                 return r.Numerator / (double)r.Denominator;
         }
         catch { }
-        return 24000 / 1001.0;
+        return null;
     }
 
     private double Offset => double.IsNaN(OffsetBox.Value) ? 0 : OffsetBox.Value;
@@ -1310,11 +1351,13 @@ public sealed partial class MainWindow : Window
             AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
             FullscreenIcon.Glyph = "\uE73F"; // BackToWindow
             _lastActivity = DateTime.UtcNow;
+            MatchRefreshRate();
         }
         else
         {
             AppWindow.SetPresenter(_windowedPresenter);
             FullscreenIcon.Glyph = "\uE740"; // FullScreen
+            Task.Run(DisplayRefresh.Restore);
             Bar.Visibility = Visibility.Visible;
             TopBar.Visibility = Visibility.Collapsed;
             SetCursorVisible(true);
@@ -1757,6 +1800,8 @@ public sealed partial class MainWindow : Window
             catch { }
             v.Add("Decoder", SafeStatus(() => t.SupportInfo.DecoderStatus) + " (Windows' HEVC / AVC decoder, hardware-accelerated when available)");
         }
+        v.Add("Refresh rate", !_matchRefresh ? "the desktop's (matching is off)"
+                            : _fullscreen ? DisplayRefresh.State : "the desktop's (matched to the video in full screen)");
         list.Add(v);
 
         var hdr = new InfoSection("HDR and Dolby Vision");
