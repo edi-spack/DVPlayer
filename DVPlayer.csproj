@@ -66,5 +66,13 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="1.8.260921001" />
     <!-- Installer, uninstaller and (later) updates; build-installer.cmd makes Setup.exe. -->
     <PackageReference Include="Velopack" Version="1.2.161" />
+    <!-- Direct3D 11, DXGI, the shader compiler and Media Foundation, for composing Dolby Vision profile 7 (Fel\). MIT. -->
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
+    <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The composer's and presenter's shaders, compiled when a profile 7 file is opened. -->
+    <EmbeddedResource Include="Fel\*.hlsl" LogicalName="%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

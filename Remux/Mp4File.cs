@@ -54,6 +54,13 @@ internal sealed class Mp4File : IRemuxSource
     /// </summary>
     public bool DualTrackDolbyVision { get; private set; }
 
+    /// <summary>
+    /// Dual-track Dolby Vision: also move the enhancement layer into the base layer frames, wrapped as NAL type 63
+    /// the way single-track profile 7 carries it (with its parameter sets in front of every key frame), for DV
+    /// Player's own composer. Off: only the RPU is moved.
+    /// </summary>
+    public bool EmbedEnhancementLayer { get; set; }
+
     private Mp4File(string path)
     {
         _file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
@@ -641,11 +648,14 @@ internal sealed class Mp4File : IRemuxSource
     }
 
     /// <summary>The base layer frame with the enhancement layer sample's RPU NAL unit(s) appended.</summary>
-    private static byte[] WithRpu(Track bl, byte[] buf, int off, int len, byte[] elBuf, int elOff, int elLen)
+    private byte[] WithRpu(Track bl, byte[] buf, int off, int len, byte[] elBuf, int elOff, int elLen, bool key)
     {
-        var output = new MemoryStream(len + 1024);
+        var output = new MemoryStream(len + 1024 + (EmbedEnhancementLayer ? elLen + 1024 : 0));
         output.Write(buf, off, len);
         int elSize = bl.Enhancement!.NalLengthSize, size = bl.NalLengthSize;
+        if (EmbedEnhancementLayer && key)
+            foreach (var ps in Fel.Nal.ParameterSets(bl.Enhancement.Info.CodecPrivate))
+                Fel.Nal.WriteWrapped(output, size, ps, 0, ps.Length);
         for (int p = elOff, end = elOff + elLen; p + elSize <= end;)
         {
             int n = 0;
@@ -657,6 +667,7 @@ internal sealed class Mp4File : IRemuxSource
                 for (int k = size - 1; k >= 0; k--) output.WriteByte((byte)(n >> (8 * k)));
                 output.Write(elBuf, nal, n);
             }
+            else if (EmbedEnhancementLayer) Fel.Nal.WriteWrapped(output, size, elBuf, nal, n);
             p = nal + n;
         }
         return output.ToArray();
@@ -707,7 +718,7 @@ internal sealed class Mp4File : IRemuxSource
             if (t.EnhancementIndex is { } ei && ei[i] >= 0)
             {
                 var (elBuf, elOff) = data[(t.Enhancement!, ei[i])];
-                buf = WithRpu(t, buf, off, len, elBuf, elOff, t.Enhancement!.Sizes[ei[i]]);
+                buf = WithRpu(t, buf, off, len, elBuf, elOff, t.Enhancement!.Sizes[ei[i]], t.Sync == null || t.Sync.Contains(i));
                 off = 0;
                 len = buf.Length;
             }

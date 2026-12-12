@@ -33,6 +33,13 @@
                                 IsTabStop="True"
                                 UseSystemFocusVisuals="False" />
 
+            <!-- Dolby Vision profile 7 composed by DV Player (Fel\FelSession): its picture, over the (video-less) player. -->
+            <SwapChainPanel x:Name="FelPanel"
+                            IsHitTestVisible="False"
+                            Visibility="Collapsed"
+                            SizeChanged="OnFelPanelSizeChanged"
+                            CompositionScaleChanged="OnFelPanelScaleChanged" />
+
             <!-- Image subtitles (PGS / VobSub), placed on the picture by the app. -->
             <Canvas IsHitTestVisible="False">
                 <Image x:Name="ImageSubtitle" Stretch="Fill" Visibility="Collapsed" />
@@ -421,6 +428,34 @@
                                                TextAlignment="Right"
                                                Typography.NumeralAlignment="Tabular"
                                                Text="100" />
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
+                    <Button x:Name="VideoButton"
+                            Style="{StaticResource BarButton}"
+                            AutomationProperties.Name="Video"
+                            ToolTipService.ToolTip="Video: Dolby Vision profile 7">
+                        <FontIcon Glyph="&#xE714;" FontSize="16" />
+                        <Button.Flyout>
+                            <Flyout x:Name="VideoFlyout"
+                                    Placement="TopEdgeAlignedRight"
+                                    FlyoutPresenterStyle="{StaticResource BarFlyout}"
+                                    Opened="OnBarFlyoutOpened"
+                                    Closed="OnBarFlyoutClosed">
+                                <StackPanel Width="360">
+                                    <TextBlock Style="{StaticResource FlyoutHeader}" Text="Dolby Vision profile 7 (two layers)" />
+                                    <ComboBox x:Name="Profile7Box"
+                                              HorizontalAlignment="Stretch"
+                                              SelectionChanged="OnProfile7SelectionChanged"
+                                              AutomationProperties.Name="Dolby Vision profile 7">
+                                        <ComboBoxItem Content="Automatic: compose FEL, convert MEL" Tag="auto" />
+                                        <ComboBoxItem Content="Convert to 8.1 (Windows Dolby Vision)" Tag="convert" />
+                                        <ComboBoxItem Content="Compose in DV Player (shown as HDR10)" Tag="compose" />
+                                    </ComboBox>
+                                    <TextBlock Margin="0,6,0,0"
+                                               Style="{StaticResource FlyoutNote}"
+                                               Text="Windows can't use the enhancement layer. Converted to 8.1, it is dropped: nothing is lost with a minimal enhancement layer (MEL), but a full one (FEL) carries picture detail. Composed, DV Player decodes both layers and builds the picture as the Dolby Vision specification defines, then shows it as HDR10 with its own tone mapping instead of Windows' Dolby Vision processing. Changing this reopens the file at the same position." />
                                 </StackPanel>
                             </Flyout>
                         </Button.Flyout>

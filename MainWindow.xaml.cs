@@ -67,6 +67,9 @@ public sealed partial class MainWindow : Window
 
     // MKV files are remuxed to MP4 on the fly (see MkvToMp4Stream): Windows applies Dolby Vision only to MP4.
     private MkvToMp4Stream? _remux;
+    private Fel.FelSession? _fel;          // Dolby Vision profile 7 composed by DV Player (the MP4 then has no video)
+    private string? _felError;             // why composing didn't start or stopped
+    private Profile7Mode _p7Mode;
     private AudioTarget _audioTarget = AudioTarget.Flac;
     private readonly ConcurrentQueue<(ulong Track, SubCue Cue)> _incomingRemuxCues = new();
     private readonly Dictionary<ulong, List<SubCue>> _remuxCues = new();
@@ -88,7 +91,9 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         _audioTarget = LoadAudioTarget();
+        _p7Mode = LoadProfile7Mode();
         SelectConvertItem();
+        SelectProfile7Item();
         _hwnd = WindowNative.GetWindowHandle(this);
 
         // ---- window ----
@@ -119,6 +124,7 @@ public sealed partial class MainWindow : Window
             Ui(UpdatePlayButton);
         };
         _player.PlaybackSession.NaturalVideoSizeChanged += (_, _) => Ui(LayoutSubtitles);
+        _player.PlaybackSession.SeekCompleted += (s, _) => _fel?.Seek(s.Position);
         Video.SetMediaPlayer(_player);
 
         SetSlideAnimations(TopBar, fromTop: true);
@@ -163,6 +169,7 @@ public sealed partial class MainWindow : Window
         _player.Pause();
         _player.Source = null;
         Video.SetMediaPlayer(null);
+        StopFel();
         _player.Dispose();
         _remux?.Dispose();
         Updates.InstallDownloadedOnExit();
@@ -235,6 +242,8 @@ public sealed partial class MainWindow : Window
             _player.Pause();
             _player.Source = null;
             _item = null;
+            StopFel();
+            _felError = null;
             _remux?.Dispose();
             _remux = null;
             _remuxCues.Clear();
@@ -253,7 +262,7 @@ public sealed partial class MainWindow : Window
             ResetTrackLists();
 
             var source = await CreateSourceAsync(path);
-            if (_path != path) { _remux?.Dispose(); _remux = null; return; } // another file was opened meanwhile
+            if (_path != path) { StopFel(); _remux?.Dispose(); _remux = null; return; } // another file was opened meanwhile
             var item = new MediaPlaybackItem(source);
             item.AudioTracksChanged += (_, _) => Ui(RefreshAudioTracks);
             item.TimedMetadataTracksChanged += (_, _) => Ui(RefreshSubtitleTracks);
@@ -298,7 +307,25 @@ public sealed partial class MainWindow : Window
         if ((ext is ".mkv" or ".mk3d" || MkvToMp4Stream.IsMp4(path)) && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
         {
             string reason = "";
-            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, out reason));
+            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, _p7Mode, out reason));
+            if (remux is { ExternalVideo: true })
+            {
+                // Dolby Vision profile 7 composed by DV Player: its decoders and composer must start, or the file is
+                // opened again with the usual conversion to 8.1.
+                var opened = remux;
+                try
+                {
+                    var fel = await Task.Run(() => new Fel.FelSession(path, opened, () => _player.PlaybackSession.Position));
+                    StartFel(fel);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Write($"fel: can't compose, converting to 8.1 instead: {ex}");
+                    _felError = $"DV Player can't compose profile 7 here ({ex.Message}); converted to 8.1 instead";
+                    remux.Dispose();
+                    remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, Profile7Mode.Convert, out reason));
+                }
+            }
             if (remux != null)
             {
                 remux.SubtitleCue += (track, cue) => _incomingRemuxCues.Enqueue((track, cue));
@@ -331,6 +358,76 @@ public sealed partial class MainWindow : Window
             }
         }
         catch { /* folder not readable: ignore */ }
+    }
+
+    // ------------------------------------------------------------------ Dolby Vision profile 7 composed by DV Player
+
+    private void StartFel(Fel.FelSession fel)
+    {
+        _fel = fel;
+        fel.Failed += message => Ui(() =>
+        {
+            if (_fel != fel) return;
+            _felError = message;
+            UpdateStatus();
+        });
+        FelPanel.Visibility = Visibility.Visible;
+        fel.Start(FelPanel, _hwnd);
+        _videoInfo = $"composed by DV Player {fel.Width}×{fel.Height}";
+        LayoutSubtitles();
+    }
+
+    private void StopFel()
+    {
+        if (_fel == null) return;
+        var fel = _fel;
+        _fel = null;
+        FelPanel.Visibility = Visibility.Collapsed;
+        fel.Dispose();
+    }
+
+    private void OnFelPanelSizeChanged(object sender, SizeChangedEventArgs e) =>
+        _fel?.Resize(FelPanel.ActualWidth, FelPanel.ActualHeight, FelPanel.CompositionScaleX, FelPanel.CompositionScaleY);
+
+    private void OnFelPanelScaleChanged(SwapChainPanel sender, object args) =>
+        _fel?.Resize(FelPanel.ActualWidth, FelPanel.ActualHeight, FelPanel.CompositionScaleX, FelPanel.CompositionScaleY);
+
+    private static Profile7Mode LoadProfile7Mode()
+    {
+        // DVPLAYER_DV_P7=auto / convert / compose overrides the setting (=keep, which leaves profile 7 alone, is read by the remuxer).
+        if (Enum.TryParse<Profile7Mode>(Environment.GetEnvironmentVariable("DVPLAYER_DV_P7"), true, out var forced)) return forced;
+        try
+        {
+            foreach (var line in File.ReadAllLines(SettingsPath))
+                if (line.StartsWith("dvp7=", StringComparison.Ordinal) && Enum.TryParse<Profile7Mode>(line[5..], true, out var mode)) return mode;
+        }
+        catch { }
+        return Profile7Mode.Auto;
+    }
+
+    private void SelectProfile7Item()
+    {
+        _updatingUi = true;
+        string tag = _p7Mode.ToString().ToLowerInvariant();
+        foreach (var o in Profile7Box.Items)
+            if (o is ComboBoxItem { Tag: string t } item && t == tag) Profile7Box.SelectedItem = item;
+        _updatingUi = false;
+    }
+
+    private void OnProfile7SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingUi || Profile7Box.SelectedItem is not ComboBoxItem { Tag: string tag } || !Enum.TryParse<Profile7Mode>(tag, true, out var mode)) return;
+        if (mode == _p7Mode) return;
+        _p7Mode = mode;
+        SaveSettings();
+        if (_path != null && _fileDv?.Profile == 7 && _item != null)
+        {
+            var session = _player.PlaybackSession;
+            var state = new ReopenState(session.Position, _item.AudioTracks.SelectedIndex, SubsList.SelectedItem as Choice, Offset,
+                                        session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening);
+            AppLog.Write($"profile 7 mode -> {mode}; reopening at {state.Position}");
+            OpenMedia(_path, state);
+        }
     }
 
     private void OnMediaOpened()
@@ -369,12 +466,13 @@ public sealed partial class MainWindow : Window
         return AudioTarget.Flac;
     }
 
-    private static void SaveAudioTarget(AudioTarget target)
+    private void SaveSettings()
     {
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-            File.WriteAllText(SettingsPath, $"convert={target.ToString().ToLowerInvariant()}{Environment.NewLine}");
+            File.WriteAllText(SettingsPath, $"convert={_audioTarget.ToString().ToLowerInvariant()}{Environment.NewLine}" +
+                                            $"dvp7={_p7Mode.ToString().ToLowerInvariant()}{Environment.NewLine}");
         }
         catch (Exception ex) { AppLog.Write($"settings not saved: {ex.Message}"); }
     }
@@ -394,7 +492,7 @@ public sealed partial class MainWindow : Window
         var target = AudioTargets.Parse(tag);
         if (target == _audioTarget) return;
         _audioTarget = target;
-        SaveAudioTarget(target);
+        SaveSettings();
         if (_path != null && _remux is { ConvertedTracks.Count: > 0 } && _item != null)
         {
             var session = _player.PlaybackSession;
@@ -455,6 +553,8 @@ public sealed partial class MainWindow : Window
         if (_videoInfo.Length > 0) parts.Add("Windows: " + DescribeWindowsVideo());
         if (_remux != null) parts.Add(_remux.Container == "MP4" ? "MP4 remuxed by DV Player" : "MKV remuxed to MP4 by DV Player");
         if (_remux?.DolbyVisionConversion is { } dvc) parts.Add($"Dolby Vision {dvc}");
+        if (_fel != null) parts.Add($"Dolby Vision profile 7 ({_remux?.EnhancementLayer ?? "two layers"}) composed by DV Player, shown as HDR10");
+        if (_felError != null) parts.Add(_felError);
         if (_remux is { ConvertedTracks.Count: > 0 } && _item != null)
         {
             int a = _item.AudioTracks.SelectedIndex;
@@ -483,6 +583,7 @@ public sealed partial class MainWindow : Window
         bool mp4 = ext is ".mp4" or ".m4v" or ".mov" || _remux != null;
         if (!mp4)
             return $"{_videoInfo}, {_fileDv.BaseLayer} (no Dolby Vision: Windows applies it only to MP4)";
+        if (_fel != null) return _videoInfo + " (Windows plays only the audio)";
         if (_fileDv.Profile == 7 && _remux?.DolbyVisionConversion == null)
             return $"{_videoInfo}, {_fileDv.BaseLayer} (Windows can't show Dolby Vision profile 7; DV Player converts it to 8.1 when libdovi is installed)";
         return DolbyVisionPluginLoaded()
@@ -943,6 +1044,7 @@ public sealed partial class MainWindow : Window
         if (aw <= 0 || ah <= 0) return;
         var s = _player.PlaybackSession;
         double vw = s.NaturalVideoWidth, vh = s.NaturalVideoHeight;
+        if (_fel != null) { vw = _fel.Height * _fel.Aspect; vh = _fel.Height; }
         if (vw <= 0 || vh <= 0) { vw = sub.Canvas.Width; vh = sub.Canvas.Height; }
         double fit = Math.Min(aw / vw, ah / vh);
         double shownW = vw * fit;
@@ -1570,7 +1672,18 @@ public sealed partial class MainWindow : Window
         var session = _player.PlaybackSession;
         var v = new InfoSection("Video");
         v.Add("State", $"{session.PlaybackState}, {MediaInfo.Time(session.Position.TotalSeconds)} of {MediaInfo.Time(session.NaturalDuration.TotalSeconds)}");
-        v.Add("Read from", _remux != null ? $"the in-memory MP4 DV Player builds from the {_remux.Container} file" : "the file, by Windows directly");
+        v.Add("Read from", _fel != null ? $"the {_remux?.Container} file, by DV Player (the in-memory MP4 Windows plays has only the audio)"
+                         : _remux != null ? $"the in-memory MP4 DV Player builds from the {_remux.Container} file" : "the file, by Windows directly");
+        if (_fel is { } fel)
+        {
+            v.Add("Resolution", $"{fel.Width} × {fel.Height}");
+            v.Add("Decoders", $"{fel.Decoder}, one for the base layer and one for the enhancement layer, on one Direct3D 11 device");
+            v.Add("Composer", "DV Player, on the GPU: polynomial and MMR mapping of the base layer, enhancement layer up-sampled and " +
+                              "inverse-quantized (NLQ), as ETSI GS CCM 001 defines, into 12-bit PQ BT.2020");
+            v.Add("Output", fel.Hdr ? $"HDR10 swap chain (PQ, BT.2020); tone mapped (BT.2390) above the display's {fel.DisplayNits:0} nits"
+                                    : "SDR swap chain (Windows HDR is off): tone mapped by DV Player");
+            v.Add("Pictures", fel.Statistics);
+        }
         if (_item is { VideoTracks.Count: > 0 })
         {
             var t = _item.VideoTracks[0];
@@ -1598,8 +1711,11 @@ public sealed partial class MainWindow : Window
             int compat = used is { Length: >= 5 } u2 ? u2[4] >> 4 : _fileDv.Compatibility;
             int level = used is { Length: >= 5 } u3 ? ((u3[2] & 1) << 5) | (u3[3] >> 3) : _fileDv.Level;
             bool active = mp4 && plugin && !(profile == 7 && _remux == null);
-            hdr.Add("Dolby Vision", active ? "active" : "not applied");
-            if (active)
+            hdr.Add("Dolby Vision", _fel != null ? "composed by DV Player" : active ? "active" : "not applied");
+            if (_fel != null)
+                hdr.Add("Profile", $"{MediaInfo.DvProfileName(profile, compat)} ({_remux?.EnhancementLayer ?? "enhancement layer"}), level {level}")
+                   .Add("Display management", "DV Player's own: the composed picture is shown as HDR10, tone mapped with the RPU's brightness metadata (level 1, level 6); Windows' Dolby Vision plugin is not used");
+            else if (active)
             {
                 hdr.Add("Applied by", "Windows' Dolby Vision plugin (Dolby Vision Extensions), which reads the RPU in every frame");
                 hdr.Add("Profile used", $"{MediaInfo.DvProfileName(profile, compat)}, level {level}" + (_remux?.DolbyVisionConversion is { } c ? $" (converted from {c})" : ""));

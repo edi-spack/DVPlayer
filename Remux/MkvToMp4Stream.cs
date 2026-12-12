@@ -4,6 +4,14 @@ namespace DVPlayer.Remux;
 
 internal sealed record RemuxSubtitleTrack(ulong Number, string? Name, string Language, string CodecId, bool IsImage);
 
+/// <summary>What happens to Dolby Vision profile 7 (base layer + enhancement layer).</summary>
+internal enum Profile7Mode
+{
+    Auto,     // full enhancement layer (FEL): composed by DV Player; minimal (MEL): converted to 8.1
+    Convert,  // always converted to 8.1 for Windows' Dolby Vision (the enhancement layer is dropped)
+    Compose,  // always composed by DV Player
+}
+
 /// <summary>
 /// Presents a Matroska file as a fragmented MP4 file, built on the fly, so Windows' MP4 reader (the only one that
 /// hands Dolby Vision to the Dolby Vision plugin) can play it. Nothing is converted ahead of time and the frames are
@@ -40,6 +48,7 @@ internal sealed class MkvToMp4Stream : Stream
         public bool DvProfile7To81;      // frames are rewritten by DolbyVisionConverter
         public int NalLengthSize = 4;
         public bool WindowsDecoder;      // converted although Windows has a decoder
+        public bool Omitted;             // left out of the MP4: DV Player decodes and shows the video itself (FEL)
     }
 
     private readonly IRemuxSource _mkv;
@@ -50,6 +59,7 @@ internal sealed class MkvToMp4Stream : Stream
     private readonly uint _timescale;
     private readonly bool _unitTicks;
     private static readonly bool TraceReads = Environment.GetEnvironmentVariable("DVPLAYER_TRACE_READS") == "1";
+    private readonly bool _externalVideo;
     private long _shift; // added to every Matroska timestamp, so the earliest one (which may be negative) becomes 0
     private readonly byte[] _head;
     private readonly byte[] _tail;
@@ -87,6 +97,21 @@ internal sealed class MkvToMp4Stream : Stream
     /// <summary>E.g. "profile 7 (MEL) → 8.1" when the Dolby Vision metadata is converted, otherwise null.</summary>
     public string? DolbyVisionConversion { get; private set; }
 
+    /// <summary>
+    /// True when the MP4 has no video: the file is Dolby Vision profile 7 and DV Player composes base and enhancement
+    /// layer itself (Fel.FelSession), with Windows playing only the audio (its clock drives the picture).
+    /// </summary>
+    public bool ExternalVideo => _externalVideo;
+
+    /// <summary>The enhancement layer type of a profile 7 file ("FEL" / "MEL"), from the first RPU, else null.</summary>
+    public string? EnhancementLayer { get; }
+
+    /// <summary>The video track (also when it is left out of the MP4).</summary>
+    public MkvTrack VideoTrack => _tracks[0].Mkv;
+
+    /// <summary>Added to a source timestamp (in its units) to get the MP4 (playback) time.</summary>
+    public long Shift => _shift;
+
     /// <summary>The Matroska track number of each audio track, in the order Windows lists them.</summary>
     public IReadOnlyList<ulong> AudioTrackNumbers => _tracks.Where(t => !t.IsVideo).Select(t => t.Mkv.Number).ToList();
     public string Description { get; }
@@ -95,7 +120,14 @@ internal sealed class MkvToMp4Stream : Stream
     public static bool IsMp4(string path) => Path.GetExtension(path).ToLowerInvariant() is ".mp4" or ".m4v" or ".mov";
 
     /// <summary>Opens the file for remuxing, or returns null (with the reason) if it can't be remuxed.</summary>
-    public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, out string reason)
+    public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, out string reason) =>
+        TryOpen(path, target, Profile7Mode.Convert, out reason);
+
+    /// <summary>
+    /// Opens the file for remuxing, or returns null (with the reason) if it can't be remuxed. <paramref name="p7"/>
+    /// decides what happens to Dolby Vision profile 7: converted to 8.1 for Windows, or composed by DV Player.
+    /// </summary>
+    public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, Profile7Mode p7, out string reason)
     {
         IRemuxSource? mkv = null;
         try
@@ -113,7 +145,7 @@ internal sealed class MkvToMp4Stream : Stream
                     throw new NotSupportedException("profile 7 conversion is off or libdovi is missing");
             }
             else mkv = MkvFile.Open(path);
-            var stream = new MkvToMp4Stream(mkv, target);
+            var stream = new MkvToMp4Stream(mkv, target, p7);
             reason = "";
             return stream;
         }
@@ -125,9 +157,24 @@ internal sealed class MkvToMp4Stream : Stream
         }
     }
 
-    private MkvToMp4Stream(IRemuxSource mkv, AudioTarget target)
+    private MkvToMp4Stream(IRemuxSource mkv, AudioTarget target, Profile7Mode p7)
     {
         _mkv = mkv;
+        // Dolby Vision profile 7: which enhancement layer, and whether DV Player composes it. Composing needs an
+        // audio track (Windows' audio clock drives the picture) and libdovi.
+        var p7Track = mkv.Tracks.FirstOrDefault(t => t.Type == MkvTrack.Video && t.Enabled);
+        if (p7Track is { CodecId: "V_MPEGH/ISO/HEVC", DvConfig: { Length: >= 5 } p7Config, CodecPrivate: { Length: > 22 } hvcc }
+            && p7Config[2] >> 1 == 7 && DolbyVisionConverter.Available)
+        {
+            int lengthSize = (hvcc[21] & 3) + 1;
+            for (int c = 0; c < mkv.Clusters.Count && c < 4 && EnhancementLayer == null; c++)
+                foreach (var f in mkv.ReadFrames(c))
+                    if (f.Track == p7Track.Number && (EnhancementLayer = DolbyVisionConverter.EnhancementLayerType(f.Buffer, f.Offset, f.Length, lengthSize)) != null) break;
+            bool audio = mkv.Tracks.Any(t => t.Type == MkvTrack.Audio && t.Enabled && !t.Encrypted);
+            _externalVideo = audio && Fel.DoviRpu.Available
+                && (p7 == Profile7Mode.Compose || (p7 == Profile7Mode.Auto && EnhancementLayer == "FEL"));
+            if (!audio && p7 != Profile7Mode.Convert) AppLog.Write("profile 7: no audio track to drive the picture; converted to 8.1 instead");
+        }
         ConversionTarget = target;
         ulong scale = mkv.TimestampScale;
         _unitTicks = 1_000_000_000UL % scale == 0 && 1_000_000_000UL / scale <= uint.MaxValue;
@@ -173,12 +220,7 @@ internal sealed class MkvToMp4Stream : Stream
             Hdr10Plus = FramesOf(0).Where(f => f.Track == _tracks[0].Mkv.Number).Take(48)
                                    .Any(f => MediaInfo.HasHdr10Plus(f.Data, _tracks[0].NalLengthSize));
         if (_tracks[0].DvProfile7To81)
-        {
-            string? el = null;
-            foreach (var f in FramesOf(0))
-                if (f.Track == _tracks[0].Mkv.Number && (el = DolbyVisionConverter.EnhancementLayerType(f.Buffer, f.Offset, f.Length, _tracks[0].NalLengthSize)) != null) break;
-            DolbyVisionConversion = $"profile 7{(el != null ? $" ({el})" : "")} → 8.1";
-        }
+            DolbyVisionConversion = $"profile 7{(EnhancementLayer != null ? $" ({EnhancementLayer})" : "")} → 8.1";
 
         ReadFirstFrames(skipped);
         _tracks.RemoveAll(t => !t.IsVideo && t.Converter == null && t.Entry is "ac-3" or "ec-3" && t.Config == null);
@@ -227,6 +269,7 @@ internal sealed class MkvToMp4Stream : Stream
             ? $", Dolby Vision profile {video0.DvConfig[2] >> 1} ({FourCC(video0.DvConfigType)})" +
               (DolbyVisionConversion != null ? $", converted from {DolbyVisionConversion}" : "")
             : "";
+        if (_externalVideo) dv += $", composed by DV Player ({EnhancementLayer ?? "enhancement layer"}), not in the MP4";
         Description = $"{video0.Entry}{dv}, {_tracks.Count - 1} audio, {subtitles.Count} text subtitle track(s)" +
                       (ConvertedTracks.Count > 0 ? $"; converted: {string.Join("; ", ConvertedTracks)}" : "");
         AppLog.Write($"remux: {Description}; timescale {_timescale}; {clusters.Count} clusters; " +
@@ -247,7 +290,7 @@ internal sealed class MkvToMp4Stream : Stream
             entry = "hvc1";
             // Profile 7 (dual layer): Windows can't compose the enhancement layer and would show only the HDR10 base
             // layer; converted to 8.1 it gets Dolby Vision. DVPLAYER_DV_P7=keep leaves it alone.
-            if (t.DvConfig is { Length: >= 5 } p && p[2] >> 1 == 7
+            if (t.DvConfig is { Length: >= 5 } p && p[2] >> 1 == 7 && !_externalVideo
                 && Environment.GetEnvironmentVariable("DVPLAYER_DV_P7") != "keep" && DolbyVisionConverter.Available)
             {
                 dvConfig = DolbyVisionConverter.Profile81Config(p);
@@ -274,6 +317,7 @@ internal sealed class MkvToMp4Stream : Stream
             DvConfig = dvConfig,
             DvConfigType = dvType,
             DvProfile7To81 = p7,
+            Omitted = _externalVideo,
             NalLengthSize = t.CodecId == "V_MPEGH/ISO/HEVC" && t.CodecPrivate.Length > 21 ? (t.CodecPrivate[21] & 3) + 1
                           : t.CodecPrivate.Length > 4 ? (t.CodecPrivate[4] & 3) + 1 : 4,
             FrameTicks = t.DefaultDurationNs > 0 ? t.DefaultDurationNs * (double)_timescale / 1e9 : 0,
@@ -456,7 +500,8 @@ internal sealed class MkvToMp4Stream : Stream
         var m = video.Mkv;
         var v = new InfoSection($"Video (track #{m.Number})")
             .Add("Sample entry", video.Entry + (video.DvConfig != null ? $" with {FourCC(video.DvConfigType)}" : ""))
-            .Add("Frames", video.DvProfile7To81 ? "enhancement layer removed and RPU rewritten in every frame; the base layer is unchanged"
+            .Add("Frames", video.Omitted ? "not in the MP4: DV Player decodes both layers and composes the picture itself; Windows plays the audio"
+                         : video.DvProfile7To81 ? "enhancement layer removed and RPU rewritten in every frame; the base layer is unchanged"
                                                 : "copied unchanged")
             .Add("Timing", "decode times and composition offsets computed from the presentation times");
         if (m.Primaries != null || m.Mastering != null || m.MaxCll != null)
@@ -472,7 +517,13 @@ internal sealed class MkvToMp4Stream : Stream
         {
             var d = new InfoSection("Dolby Vision");
             string record = $"{FourCC(video.DvConfigType)}: profile {MediaInfo.DvProfileName(dv[2] >> 1, dv[4] >> 4)}, level {((dv[2] & 1) << 5) | (dv[3] >> 3)}";
-            if (video.DvProfile7To81)
+            if (video.Omitted)
+            {
+                d.Add("Composition", $"profile 7 ({EnhancementLayer ?? "enhancement layer"}): base layer, enhancement layer and RPU composed by DV Player " +
+                      "as the Dolby Vision specification (ETSI GS CCM 001) defines, on the GPU, into 12-bit PQ BT.2020");
+                d.Add("Shown as", "HDR10 (PQ) with DV Player's own tone mapping from the RPU's brightness metadata; Windows' Dolby Vision display management is not used");
+            }
+            else if (video.DvProfile7To81)
             {
                 d.Add("Conversion", $"{DolbyVisionConversion}, with libdovi (the same as dovi_tool -m 2)");
                 bool mel = DolbyVisionConversion?.Contains("MEL") == true, fel = DolbyVisionConversion?.Contains("FEL") == true;
@@ -559,14 +610,20 @@ internal sealed class MkvToMp4Stream : Stream
             w.Zeros(24);
             w.U32(_tracks.Count + 1);
         });
-        foreach (var t in _tracks) WriteTrak(w, t, duration);
+        foreach (var t in Written) WriteTrak(w, t, duration);
         w.Box("mvex", () =>
         {
             w.FullBox("mehd", 1, 0, () => w.U64(duration));
-            foreach (var t in _tracks)
+            foreach (var t in Written)
                 w.FullBox("trex", 0, 0, () => { w.U32(t.Id); w.U32(1); w.U32(0); w.U32(0); w.U32(0); });
         });
     });
+
+    /// <summary>The tracks in the MP4 (the video is left out when DV Player shows it).</summary>
+    private IEnumerable<OutTrack> Written => _tracks.Where(t => !t.Omitted);
+
+    /// <summary>The track the segment index and random access table describe: the video, or the first audio track.</summary>
+    private uint IndexTrackId => (uint)Written.First().Id;
 
     private void WriteTrak(BoxWriter w, OutTrack t, long duration) => w.Box("trak", () =>
     {
@@ -710,7 +767,7 @@ internal sealed class MkvToMp4Stream : Stream
         var keyClusters = _mkv.Cues.Select(c => c.ClusterOffset).ToHashSet();
         w.FullBox("sidx", 1, 0, () =>
         {
-            w.U32(_tracks[0].Id);
+            w.U32(IndexTrackId);
             w.U32(_timescale);
             w.U64(Ticks(clusters[0].Timestamp));
             w.U64(0); // first_offset: the first fragment follows directly
@@ -745,7 +802,7 @@ internal sealed class MkvToMp4Stream : Stream
         {
             w.FullBox("tfra", 1, 0, () =>
             {
-                w.U32(_tracks[0].Id);
+                w.U32(IndexTrackId);
                 w.U32(0); // 1-byte traf/trun/sample numbers
                 w.U32(entries.Count);
                 foreach (var (time, offset) in entries) { w.U64(time); w.U64(offset); w.U8(1); w.U8(1); w.U8(1); }
@@ -848,7 +905,7 @@ internal sealed class MkvToMp4Stream : Stream
         var runs = new Dictionary<ulong, TrackRun>();
         foreach (var f in frames)
         {
-            if (!_byNumber.TryGetValue(f.Track, out var t) || t.Converter != null) continue;
+            if (!_byNumber.TryGetValue(f.Track, out var t) || t.Converter != null || t.Omitted) continue;
             if (!runs.TryGetValue(f.Track, out var run)) runs[f.Track] = run = new TrackRun { Track = t };
             run.Frames.Add(f);
         }

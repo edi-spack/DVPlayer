@@ -67,6 +67,7 @@ a panel above the bar. The window can be made as narrow as 600 pixels (at 100 % 
 | Previous / next video in the folder | ⏮ / ⏭ buttons | Ctrl+B / Ctrl+F, media keys |
 | Seek | click or drag the bar | |
 | Audio track, and the format DTS / TrueHD are converted to | ♫ button | |
+| What happens to Dolby Vision profile 7 (convert to 8.1, or compose in DV Player) | video button | |
 | Subtitle track (embedded or loaded), load a subtitle file, subtitle offset (+ = later) | subtitles button, or drag the file onto the window | `[` / `]` (offset ±0.1 s) |
 | Volume, mute | speaker button (or the mouse wheel over it) | Up / Down, M |
 | Fullscreen | fullscreen button or double-click video | F / F11, Esc to leave |
@@ -149,6 +150,38 @@ libdovi, and the MP4 gets a profile 8.1 `dvvC` record (HDR10-compatible). Window
   of both layouts (written by ffmpeg) give the same results.
 - `DVPLAYER_DV_P7=keep` turns the conversion off.
 
+### Full enhancement layer (FEL): composed by DV Player
+A full enhancement layer carries picture detail that the base layer and RPU alone can't rebuild, so converting such a
+file to 8.1 loses it. DV Player can compose profile 7 itself, as the Dolby Vision specification defines it
+(ETSI GS CCM 001 V1.1.1, clause 5.4). It was written from the specification and checked against the reading of the
+LibreELEC "Hades" fork (whose libplacebo patch composes the same way), without using its code:
+- The video button chooses: **Automatic** (the default: FEL files are composed, MEL files converted to 8.1),
+  **Convert to 8.1**, or **Compose in DV Player**. The choice is kept in `settings.txt` (`dvp7=`); changing it reopens
+  the file at the same position. `DVPLAYER_DV_P7=auto|convert|compose` overrides it.
+- How: the in-memory MP4 then has no video track, so Windows plays only the audio (and its clock says which picture
+  is due). DV Player reads the video itself, splits every frame into base layer, enhancement layer (NAL type 63) and
+  RPU (parsed with libdovi), decodes both layers with Windows' HEVC decoder (hardware, Direct3D 11, P010) and pairs
+  them by time. Each picture is composed on the GPU in compute shaders, in integers as the clause says: the
+  polynomial mapping of the luma and the NLQ inverse quantization from tables, the chroma's MMR mapping (orders 1-3)
+  evaluated exactly per chroma sample with the luma down-sampled as the clause says, and a half-size enhancement
+  layer up-sampled with the integer filters of annex B.3. The 12-bit result is converted to R'G'B' with the RPU's
+  matrix and the stream's chroma location, and drawn into a `SwapChainPanel` as HDR10 (PQ, BT.2020).
+- Shown as HDR10: Windows' Dolby Vision processing isn't used (it can't take a composed picture). DV Player tone
+  maps with ITU-R BT.2390 when the picture is brighter than the display: the source peak is the shot's (RPU level 1),
+  else the content's (level 6), the target the display's peak brightness as Windows reports it. With Windows HDR off
+  it draws SDR (BT.709, gamma 2.2) itself. Composing needs an audio track; a file without one is converted to 8.1.
+- Pictures the composer can't take are shown as the base layer (and counted in the info dialog): an RPU libdovi
+  can't parse, a component that mixes polynomial and MMR pieces (libdovi doesn't keep which piece is which), MMR on
+  the luma, an enhancement layer of an unexpected size, coefficients of more than 40 bits.
+- Tested: the GPU composer gives the same samples as a CPU transcription of the clause (`Fel\CcmComposer.cs`) on
+  random metadata (1 to 4 pieces, MMR of order 1-3, mixed pieces, `coefficient_log2_denom` 18 and 23, 10- and 12-bit
+  output, no residual). End to end, a synthetic profile 7 FEL file (4K base layer, 1080p enhancement layer, RPUs with
+  a three-piece luma polynomial, MMR chroma and NLQ, muxed with dovi_tool) played in DV Player gives exactly the
+  reference's samples, picture for picture. Windows' HEVC decoder is bit-exact to ffmpeg's on both layers. The MEL
+  sample composes to the base layer exactly (as it should), single- and dual-track. No real FEL disc was available.
+- Not done: output to the TV as Dolby Vision (TV-led, as Hades does on Linux by sending the Dolby Vision tunnel over
+  HDMI). Windows has no API for the HDMI metadata (VSIF) or a bit-exact path to the TV.
+
 ## Audio conversion
 Windows has no DTS or TrueHD decoder (it only has "IEC-61937 converters" that pass the bitstream to an AV receiver
 over HDMI / S/PDIF). DV Player checks this on each PC: it asks Media Foundation for a decoder that turns the format
@@ -196,6 +229,7 @@ The ⓘ button (or I) opens three columns:
 - **Windows:** what Windows is doing with the video. Windows' playback API does not report Dolby Vision, so the
   player shows "Dolby Vision active" when the file is a DV MP4 (or a remuxed DV MKV) and Windows has loaded its
   Dolby Vision plugin; for DV in an MKV played directly it names the base layer that is shown instead.
+- "Dolby Vision profile 7 (FEL) composed by DV Player, shown as HDR10" while DV Player composes the picture itself.
 - "MKV remuxed to MP4 by DV Player" is shown while an MKV plays through the remuxer, and "Audio: TrueHD → FLAC"
   (for example) while a converted track plays.
 
@@ -207,7 +241,10 @@ The ⓘ button (or I) opens three columns:
 - Subtitles are drawn by the app as XAML elements over the video, so an offset can be applied: embedded text
   tracks and image tracks (PGS / VobSub, which Windows decodes into bitmaps) via `TimedMetadataTrack`, and
   external subtitle files parsed by the app. Text subtitles are shown on a translucent box (WinUI has no text outline).
+- Dolby Vision profile 7 composed by DV Player (`Fel\`): Vortice (Direct3D 11, DXGI, the shader compiler, Media
+  Foundation) for the decoders, the compute shaders (`Composer.hlsl`) and the swap chain (`Present.hlsl`).
 - Diagnostics: set the environment variable `DVPLAYER_LOG=1` to write `%TEMP%\DVPlayer.log`.
+  `DVPLAYER_FEL_DUMP=<folder>` writes the composed planes of the first three pictures of a composed profile 7 file.
 
 ## Known limitations
 - For embedded subtitles, a *negative* offset (subtitles earlier) only works for lines already shown, e.g. after
@@ -217,9 +254,11 @@ The ⓘ button (or I) opens three columns:
   no DTS decoder, although it reports the track as supported. Such tracks are labelled "(no sound: Windows can't
   decode DTS)". Media Player has the same problem. In remuxed MKV files they are converted (see above).
 - Other audio codecs Windows can't decode show as "(unsupported)".
+- Composed profile 7: after a seek the picture catches up from the key frame before the target while the sound already
+  plays (a fraction of a second); the subtitle and audio offsets work as usual.
 
 ## Licence
-DV Player is MIT-licensed. libdovi (`dovi\dovi.dll`) is MIT-licensed too (licence in `dovi\LICENSE.txt`). The FFmpeg DLLs are separate libraries under the
+DV Player is MIT-licensed. libdovi (`dovi\dovi.dll`) is MIT-licensed too (licence in `dovi\LICENSE.txt`). Vortice.Windows (Direct3D, Media Foundation bindings) is MIT-licensed. The FFmpeg DLLs are separate libraries under the
 LGPL (version 2.1 or later; the licence is copied to `ffmpeg\LICENSE.txt`), loaded at run time and replaceable by any compatible FFmpeg 8.1 build. The source code is
 FFmpeg's release from https://ffmpeg.org/releases/, built unchanged with the options in `ffmpeg\BUILD.txt`. DTS and Dolby hold patents on their formats; check what applies before
 distributing builds that include the FFmpeg DLLs.
