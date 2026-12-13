@@ -67,7 +67,7 @@ public sealed partial class MainWindow : Window
 
     // MKV files are remuxed to MP4 on the fly (see MkvToMp4Stream): Windows applies Dolby Vision only to MP4.
     private MkvToMp4Stream? _remux;
-    private Fel.FelSession? _fel;          // Dolby Vision profile 7 composed by DV Player (the MP4 then has no video)
+    private Fel.FelSession? _fel;          // Dolby Vision profile 7 / 10 or HDR10+ shown by DV Player (the MP4 then has no video)
     private string? _felError;             // why composing didn't start or stopped
     private Profile7Mode _p7Mode;
     private bool _renderHdr10Plus;         // HDR10+ videos shown by DV Player with their per-scene metadata
@@ -316,11 +316,12 @@ public sealed partial class MainWindow : Window
         if ((ext is ".mkv" or ".mk3d" || MkvToMp4Stream.IsMp4(path)) && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
         {
             string reason = "";
-            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, _p7Mode, _renderHdr10Plus, out reason));
+            var remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, _p7Mode, _renderHdr10Plus, true, out reason));
             if (remux is { ExternalVideo: true })
             {
-                // Dolby Vision profile 7 composed (or HDR10+ rendered) by DV Player: its decoders and composer must
-                // start, or the file is opened again the usual way (profile 7 converted to 8.1; HDR10+ to Windows).
+                // Dolby Vision profile 7 composed (or profile 10 or HDR10+ rendered) by DV Player: its decoders and
+                // composer must start, or the file is opened again the usual way (profile 7 converted to 8.1; HDR10+
+                // and profile 10 to Windows, which shows profile 10's base layer).
                 var opened = remux;
                 try
                 {
@@ -329,12 +330,13 @@ public sealed partial class MainWindow : Window
                 }
                 catch (Exception ex)
                 {
-                    bool hdr10Plus = remux.RendersHdr10Plus;
-                    AppLog.Write($"fel: can't {(hdr10Plus ? "render HDR10+, Windows plays it" : "compose, converting to 8.1")} instead: {ex}");
+                    bool hdr10Plus = remux.RendersHdr10Plus, profile10 = remux.RendersProfile10;
+                    AppLog.Write($"fel: can't {(hdr10Plus ? "render HDR10+, Windows plays it" : profile10 ? "render profile 10, Windows plays its base layer" : "compose, converting to 8.1")} instead: {ex}");
                     _felError = hdr10Plus ? $"DV Player can't render HDR10+ here ({ex.Message}); Windows plays it as HDR10"
+                              : profile10 ? $"DV Player can't render Dolby Vision profile 10 here ({ex.Message}); Windows shows the base layer"
                                           : $"DV Player can't compose profile 7 here ({ex.Message}); converted to 8.1 instead";
                     remux.Dispose();
-                    remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, Profile7Mode.Convert, false, out reason));
+                    remux = await Task.Run(() => MkvToMp4Stream.TryOpen(path, _audioTarget, Profile7Mode.Convert, false, false, out reason));
                 }
             }
             if (remux != null)
@@ -639,7 +641,8 @@ public sealed partial class MainWindow : Window
         if (_videoInfo.Length > 0) parts.Add("Windows: " + DescribeWindowsVideo());
         if (_remux != null) parts.Add(_remux.Container == "MP4" ? "MP4 remuxed by DV Player" : "MKV remuxed to MP4 by DV Player");
         if (_remux?.DolbyVisionConversion is { } dvc) parts.Add($"Dolby Vision {dvc}");
-        if (_fel is { DolbyVision: true }) parts.Add($"Dolby Vision profile 7 ({_remux?.EnhancementLayer ?? "two layers"}) composed by DV Player, shown as HDR10");
+        if (_fel is { Profile: 10 }) parts.Add("Dolby Vision profile 10 (AV1) rendered by DV Player, shown as HDR10");
+        else if (_fel is { DolbyVision: true }) parts.Add($"Dolby Vision profile 7 ({_remux?.EnhancementLayer ?? "two layers"}) composed by DV Player, shown as HDR10");
         else if (_fel != null) parts.Add("HDR10+ rendered by DV Player, tone mapped scene by scene");
         if (_felError != null) parts.Add(_felError);
         if (_remux is { ConvertedTracks.Count: > 0 } && _item != null)
@@ -673,6 +676,8 @@ public sealed partial class MainWindow : Window
         if (_fel != null) return _videoInfo + " (Windows plays only the audio)";
         if (_fileDv.Profile == 7 && _remux?.DolbyVisionConversion == null)
             return $"{_videoInfo}, {_fileDv.BaseLayer} (Windows can't show Dolby Vision profile 7; DV Player converts it to 8.1 when libdovi is installed)";
+        if (_fileDv.Profile == 10)
+            return $"{_videoInfo}, {_fileDv.BaseLayer} (Windows' Dolby Vision plugin doesn't take profile 10)";
         return DolbyVisionPluginLoaded()
             ? $"Dolby Vision active · {_videoInfo}"
             : $"{_videoInfo}, {_fileDv.BaseLayer} (Dolby Vision plugin not loaded: install Dolby Vision Extensions)";
@@ -1778,9 +1783,17 @@ public sealed partial class MainWindow : Window
         else if (_fel is { } fel)
         {
             v.Add("Resolution", $"{fel.Width} × {fel.Height}");
-            v.Add("Decoders", $"{fel.Decoder}, one for the base layer and one for the enhancement layer, on one Direct3D 11 device");
-            v.Add("Composer", "DV Player, on the GPU: polynomial and MMR mapping of the base layer, enhancement layer up-sampled and " +
-                              "inverse-quantized (NLQ), as ETSI GS CCM 001 defines, into 12-bit PQ BT.2020");
+            if (fel.Profile == 10)
+            {
+                v.Add("Decoder", $"{fel.Decoder}, Direct3D 11");
+                v.Add("Composer", "DV Player, on the GPU: polynomial and MMR mapping of the base layer, as ETSI GS CCM 001 defines, into 12-bit PQ BT.2020");
+            }
+            else
+            {
+                v.Add("Decoders", $"{fel.Decoder}, one for the base layer and one for the enhancement layer, on one Direct3D 11 device");
+                v.Add("Composer", "DV Player, on the GPU: polynomial and MMR mapping of the base layer, enhancement layer up-sampled and " +
+                                  "inverse-quantized (NLQ), as ETSI GS CCM 001 defines, into 12-bit PQ BT.2020");
+            }
             v.Add("Output", fel.Hdr ? $"HDR10 swap chain (PQ, BT.2020); tone mapped (BT.2390) above the display's {fel.DisplayNits:0} nits"
                                     : "SDR swap chain (Windows HDR is off): tone mapped by DV Player");
             v.Add("Pictures", fel.Statistics);
@@ -1798,7 +1811,7 @@ public sealed partial class MainWindow : Window
                 v.Add("Transfer", _hdrKind != null ? $"PQ / HLG ({_hdrKind})" : "SDR or not reported");
             }
             catch { }
-            v.Add("Decoder", SafeStatus(() => t.SupportInfo.DecoderStatus) + " (Windows' HEVC / AVC decoder, hardware-accelerated when available)");
+            v.Add("Decoder", SafeStatus(() => t.SupportInfo.DecoderStatus) + " (Windows' HEVC / AVC / AV1 decoder, hardware-accelerated when available)");
         }
         v.Add("Refresh rate", !_matchRefresh ? "the desktop's (matching is off)"
                             : _fullscreen ? DisplayRefresh.State : "the desktop's (matched to the video in full screen)");
@@ -1813,10 +1826,10 @@ public sealed partial class MainWindow : Window
             int profile = used is { Length: >= 5 } u ? u[2] >> 1 : _fileDv.Profile;
             int compat = used is { Length: >= 5 } u2 ? u2[4] >> 4 : _fileDv.Compatibility;
             int level = used is { Length: >= 5 } u3 ? ((u3[2] & 1) << 5) | (u3[3] >> 3) : _fileDv.Level;
-            bool active = mp4 && plugin && !(profile == 7 && _remux == null);
+            bool active = mp4 && plugin && !(profile == 7 && _remux == null) && profile != 10;
             hdr.Add("Dolby Vision", _fel != null ? "composed by DV Player" : active ? "active" : "not applied");
             if (_fel != null)
-                hdr.Add("Profile", $"{MediaInfo.DvProfileName(profile, compat)} ({_remux?.EnhancementLayer ?? "enhancement layer"}), level {level}")
+                hdr.Add("Profile", $"{MediaInfo.DvProfileName(profile, compat)}{(profile == 7 ? $" ({_remux?.EnhancementLayer ?? "enhancement layer"})" : "")}, level {level}")
                    .Add("Display management", "DV Player's own: the composed picture is shown as HDR10, tone mapped with the RPU's brightness metadata (level 1, level 6); Windows' Dolby Vision plugin is not used");
             else if (active)
             {
@@ -1825,7 +1838,9 @@ public sealed partial class MainWindow : Window
                 hdr.Add("Base layer", compat == 0 ? "none (Dolby Vision only)" : $"{_fileDv.BaseLayer}, shaped by the Dolby Vision metadata");
             }
             else
-                hdr.Add("Why not", !mp4 ? "Windows applies Dolby Vision only to MP4; this file is played directly"
+                hdr.Add("Why not", profile == 10 ? (_felError ?? "Windows' Dolby Vision plugin takes only profiles 5, 8 and 9, and DV Player can't render this profile 10 file " +
+                                                    (compat == 0 ? "(no compatible base layer: its IPT signal is not supported)" : "(it needs an audio track and libdovi)"))
+                                 : !mp4 ? "Windows applies Dolby Vision only to MP4; this file is played directly"
                                  : !plugin ? "Windows' Dolby Vision plugin is not loaded (install Dolby Vision Extensions)"
                                  : "profile 7 can't be shown by Windows and was not converted")
                    .Add("Shown instead", _fileDv.BaseLayer);

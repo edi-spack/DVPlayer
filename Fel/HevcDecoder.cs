@@ -10,7 +10,8 @@ internal readonly record struct DecodedPicture(ID3D11Texture2D Texture, int Subr
 
 /// <summary>
 /// Windows' own HEVC decoder (the Media Foundation transform of "HEVC Video Extensions"), decoding on the graphics
-/// card through Direct3D 11. Access units go in as Annex B byte streams with their presentation time; pictures come
+/// card through Direct3D 11 (or the AV1 one of "AV1 Video Extension", for Dolby Vision profile 10). Access units go in as
+/// Annex B byte streams (AV1: temporal units of OBUs) with their presentation time; pictures come
 /// out in display order as P010 (10-bit) or NV12 (8-bit) textures with the time of the access unit they came in with.
 /// DV Player uses two: one for the base layer and one for the enhancement layer of Dolby Vision profile 7.
 /// </summary>
@@ -18,7 +19,8 @@ internal sealed class HevcDecoder : IDisposable
 {
     private static readonly Guid CategoryVideoDecoder = new("d6c02d4b-6833-45b4-971a-05a4b04bab91");
     private static readonly Guid MajorVideo = new("73646976-0000-0010-8000-00aa00389b71");
-    private static readonly Guid FormatHevc = new("43564548-0000-0010-8000-00aa00389b71");
+    public static readonly Guid FormatHevc = new("43564548-0000-0010-8000-00aa00389b71");
+    public static readonly Guid FormatAv1 = new("31305641-0000-0010-8000-00aa00389b71");  // MFVideoFormat_AV1
     public static readonly Guid FormatP010 = new("30313050-0000-0010-8000-00aa00389b71");
     public static readonly Guid FormatNv12 = new("3231564e-0000-0010-8000-00aa00389b71");
     private static readonly Guid KeyMajorType = new("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
@@ -50,12 +52,15 @@ internal sealed class HevcDecoder : IDisposable
     private readonly string _label = "";
     public Guid OutputFormat { get; private set; }
 
-    public HevcDecoder(IMFDXGIDeviceManager manager, int width, int height, string label)
+    public HevcDecoder(IMFDXGIDeviceManager manager, int width, int height, string label) : this(manager, width, height, label, FormatHevc) { }
+
+    /// <summary>A decoder for <paramref name="format"/>: <see cref="FormatHevc"/> or <see cref="FormatAv1"/> (temporal units of OBUs).</summary>
+    public HevcDecoder(IMFDXGIDeviceManager manager, int width, int height, string label, Guid format)
     {
         MediaFactory.MFStartup(true).CheckError();
         // Synchronous decoders only (the Microsoft one is): with the Direct3D manager it decodes on the graphics card.
         using var found = MediaFactory.MFTEnumEx(CategoryVideoDecoder, MftEnumSync | MftEnumLocal | MftEnumSortAndFilter,
-            new RegisterTypeInfo { GuidMajorType = MajorVideo, GuidSubtype = FormatHevc }, null);
+            new RegisterTypeInfo { GuidMajorType = MajorVideo, GuidSubtype = format }, null);
         IMFTransform? mft = null;
         string name = "";
         foreach (var activate in found)
@@ -64,7 +69,7 @@ internal sealed class HevcDecoder : IDisposable
             {
                 name = activate.GetString(new Guid("314ffbae-5b41-4c95-9c19-4e7d586face3")); // MFT_FRIENDLY_NAME_Attribute
             }
-            catch { name = "HEVC decoder"; }
+            catch { name = format == FormatAv1 ? "AV1 decoder" : "HEVC decoder"; }
             try
             {
                 mft = activate.ActivateObject<IMFTransform>();
@@ -75,7 +80,9 @@ internal sealed class HevcDecoder : IDisposable
             }
             catch (Exception ex) { AppLog.Write($"{label}: {name} failed to load: {ex.Message}"); mft = null; }
         }
-        _mft = mft ?? throw new NotSupportedException("no HEVC decoder that decodes on the graphics card (install \"HEVC Video Extensions\")");
+        _mft = mft ?? throw new NotSupportedException(format == FormatAv1
+            ? "no AV1 decoder that decodes on the graphics card (install \"AV1 Video Extension\")"
+            : "no HEVC decoder that decodes on the graphics card (install \"HEVC Video Extensions\")");
         Name = name;
         _label = label;
 
@@ -85,7 +92,7 @@ internal sealed class HevcDecoder : IDisposable
 
         using var input = MediaFactory.MFCreateMediaType();
         input.Set(KeyMajorType, MajorVideo);
-        input.Set(KeySubtype, FormatHevc);
+        input.Set(KeySubtype, format);
         // The decoder refuses an output type until it knows the frame size (a wrong one is corrected by a stream change).
         MediaFactory.MFSetAttributeSize(input, KeyFrameSize, (uint)width, (uint)height).CheckError();
         _mft.SetInputType(0, input, 0);
@@ -124,7 +131,7 @@ internal sealed class HevcDecoder : IDisposable
             if (sub == FormatNv12 && chosen == null) { chosen = type; continue; }
             type.Dispose();
         }
-        if (chosen == null) throw new NotSupportedException("the HEVC decoder offers neither P010 nor NV12");
+        if (chosen == null) throw new NotSupportedException("the decoder offers neither P010 nor NV12");
         _mft.SetOutputType(0, chosen, 0);
         OutputFormat = chosen.GetGUID(KeySubtype);
         if (MediaFactory.MFGetAttributeSize(chosen, KeyFrameSize, out uint w, out uint h).Success) { _width = (int)w; _height = (int)h; }
@@ -143,7 +150,7 @@ internal sealed class HevcDecoder : IDisposable
         AppLog.Write($"{_label}: output {(OutputFormat == FormatP010 ? "P010" : OutputFormat == FormatNv12 ? "NV12" : OutputFormat.ToString())} {_width}x{_height}");
     }
 
-    /// <summary>Decodes one access unit (Annex B), giving every picture that comes out to <paramref name="output"/>.</summary>
+    /// <summary>Decodes one access unit (Annex B, or an AV1 temporal unit), giving every picture that comes out to <paramref name="output"/>.</summary>
     public void Decode(byte[] annexB, int length, long time, Action<DecodedPicture> output)
     {
         using var buffer = MediaFactory.MFCreateMemoryBuffer(length);

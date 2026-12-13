@@ -103,6 +103,7 @@ internal static unsafe class DoviRpu
     private static readonly object Gate = new();
     private static bool _tried, _loaded;
     private static delegate* unmanaged<byte*, nuint, IntPtr> _parse;
+    private static delegate* unmanaged<byte*, nuint, IntPtr> _parseObu; // AV1 (profile 10); null in an older libdovi
     private static delegate* unmanaged<IntPtr, IntPtr> _error;
     private static delegate* unmanaged<IntPtr, void> _free;
     private static delegate* unmanaged<IntPtr, Header*> _header;
@@ -247,6 +248,8 @@ internal static unsafe class DoviRpu
                     _freeMapping = (delegate* unmanaged<Mapping*, void>)NativeLibrary.GetExport(lib, "dovi_rpu_free_data_mapping");
                     _dm = (delegate* unmanaged<IntPtr, VdrDm*>)NativeLibrary.GetExport(lib, "dovi_rpu_get_vdr_dm_data");
                     _freeDm = (delegate* unmanaged<VdrDm*, void>)NativeLibrary.GetExport(lib, "dovi_rpu_free_vdr_dm_data");
+                    if (NativeLibrary.TryGetExport(lib, "dovi_parse_itu_t35_dovi_metadata_obu", out var obu))
+                        _parseObu = (delegate* unmanaged<byte*, nuint, IntPtr>)obu;
                     _loaded = true;
                 }
                 catch (Exception ex)
@@ -263,15 +266,30 @@ internal static unsafe class DoviRpu
     /// <paramref name="composer"/> is null if the RPU reuses an earlier one's mapping (use_prev_vdr_rpu_flag), and
     /// <paramref name="display"/> if it has no display management metadata.
     /// </summary>
-    public static bool Parse(ReadOnlySpan<byte> nal, out ComposerMetadata? composer, out DisplayMetadata? display, out string? elType, out string error)
+    public static bool Parse(ReadOnlySpan<byte> nal, out ComposerMetadata? composer, out DisplayMetadata? display, out string? elType, out string error) =>
+        Parse(nal, av1: false, out composer, out display, out elType, out error);
+
+    /// <summary>True if this libdovi reads the RPUs of AV1 (Dolby Vision profile 10).</summary>
+    public static bool ReadsAv1 => Available && _parseObu != null;
+
+    /// <summary>
+    /// Parses the RPU of an AV1 frame: the payload of an ITU-T T.35 metadata OBU, from its country code (0xB5) on.
+    /// Otherwise as <see cref="Parse(ReadOnlySpan{byte}, out ComposerMetadata?, out DisplayMetadata?, out string?, out string)"/>.
+    /// </summary>
+    public static bool ParseAv1(ReadOnlySpan<byte> t35, out ComposerMetadata? composer, out DisplayMetadata? display, out string error) =>
+        Parse(t35, av1: true, out composer, out display, out _, out error);
+
+    private static bool Parse(ReadOnlySpan<byte> data, bool av1, out ComposerMetadata? composer, out DisplayMetadata? display, out string? elType, out string error)
     {
         composer = null;
         display = null;
         elType = null;
         error = "";
         if (!Available) { error = "libdovi is not available"; return false; }
+        if (av1 && _parseObu == null) { error = "this libdovi does not read AV1 RPUs"; return false; }
         IntPtr rpu;
-        fixed (byte* b = nal) rpu = _parse(b, (nuint)nal.Length);
+        fixed (byte* b = data) rpu = av1 ? _parseObu(b, (nuint)data.Length) : _parse(b, (nuint)data.Length);
+        if (rpu == IntPtr.Zero) { error = "libdovi returned nothing"; return false; }
         try
         {
             if (_error(rpu) is var e && e != IntPtr.Zero) { error = Marshal.PtrToStringUTF8(e) ?? "unknown error"; return false; }

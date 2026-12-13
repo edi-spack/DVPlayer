@@ -284,6 +284,7 @@ internal sealed class Mp4File : IRemuxSource
         {
             "hvc1" or "hev1" or "dvh1" or "dvhe" => "V_MPEGH/ISO/HEVC",
             "avc1" or "avc3" or "dva1" or "dvav" => "V_MPEG4/ISO/AVC",
+            "av01" or "dav1" => "V_AV1",
             _ => "V_MP4/" + entry.Type,
         };
         foreach (var c in Children(b, entry.Start + 78, entry.End))
@@ -291,7 +292,7 @@ internal sealed class Mp4File : IRemuxSource
             var d = b.AsSpan(c.Start, c.End - c.Start);
             switch (c.Type)
             {
-                case "hvcC" or "avcC": info.CodecPrivate = d.ToArray(); break;
+                case "hvcC" or "avcC" or "av1C": info.CodecPrivate = d.ToArray(); break;
                 case "dvcC" or "dvvC" or "dvwC":
                     info.DvConfigType = BinaryPrimitives.ReadUInt32BigEndian(Encoding.ASCII.GetBytes(c.Type));
                     info.DvConfig = d.ToArray();

@@ -7,7 +7,8 @@ Windows' own media pipeline — the same one "Movies & TV" and "Media Player" us
 ## Requirements
 - Windows 10 2004+ / Windows 11 with an HDR-capable display
 - From the Microsoft Store: **HEVC Video Extensions** and **Dolby Vision Extensions**
-  (on some laptops Dolby Vision support comes preinstalled as "Dolby Vision Access")
+  (on some laptops Dolby Vision support comes preinstalled as "Dolby Vision Access"); for AV1 videos (Dolby Vision
+  profile 10) also **AV1 Video Extension**
 - To build: .NET 10 SDK (the Windows App SDK comes from NuGet) (`winget install Microsoft.DotNet.SDK.10`)
 
 ## Build
@@ -51,7 +52,7 @@ tag `ffmpeg-<version>`, then put the new release's URL, SHA-256 (in its release 
 `NativeDeps.targets`. libdovi 3.4.0 (`dovi.dll`, 0.5 MB) comes from
 [quietvoid/dovi_tool](https://github.com/quietvoid/dovi_tool)'s release 2.3.4. Neither library is in the repository.
 Without FFmpeg, DTS and TrueHD tracks are left out of remuxed MKV files; without libdovi, Dolby Vision profile 7 plays
-as HDR10.
+as HDR10 and profile 10 as its base layer.
 
 The app icon (`Assets\DVPlayer.ico`) is drawn by `Assets\make-icon.ps1`; run it again after changing the design.
 
@@ -107,13 +108,15 @@ Non-UTF-8 subtitle files are read as Windows-1250 (Romanian/Central European).
   MP4 fragment (`moof` + `mdat`) only when Windows reads that part of the virtual MP4, and frames are copied unchanged.
 - The Dolby Vision configuration record (`dvcC`/`dvvC` in the MKV's BlockAdditionMapping) goes into the MP4 sample
   description, next to `hvcC`; the per-frame Dolby Vision metadata (RPU) travels inside the HEVC frames. Profile 8 uses
-  the `hvc1` sample entry, profile 5 `dvh1` (override with `DVPLAYER_DV_SAMPLE_ENTRY=hvc1|hev1|dvh1|dvhe`). HDR10
+  the `hvc1` sample entry, profile 5 `dvh1` (override with `DVPLAYER_DV_SAMPLE_ENTRY=hvc1|hev1|dvh1|dvhe`). AV1 goes
+  into `av01` with `av1C` (the MKV's CodecPrivate, which is that record), its frames unchanged (Matroska and MP4 store
+  AV1 the same way), also for Dolby Vision profile 10.0, whose own entry `dav1` Windows can't decode. HDR10
   colour, mastering display and light level metadata are copied into `colr`, `mdcv` and `clli`.
-- Carried over: the first HEVC or AVC video track; AAC, AC-3, E-AC-3, MP3 and FLAC audio; text subtitles (SRT,
+- Carried over: the first HEVC, AVC or AV1 video track; AAC, AC-3, E-AC-3, MP3 and FLAC audio; text subtitles (SRT,
   ASS/SSA, WebVTT) and image subtitles (PGS from Blu-rays, VobSub from DVDs). DV Player reads the subtitles itself and
   draws them like other subtitles, offset included; PGS and VobSub pictures are decoded only when they are shown.
 - Converted: DTS (core, DTS-HD MA, DTS Express), TrueHD and MLP, which Windows can't decode (see "Audio conversion").
-- Left out: Opus (Windows decodes it, but its MP4 reader refuses Opus in MP4) and Vorbis (no common MP4 mapping). If the MKV can't be remuxed (no HEVC/AVC video, clusters of
+- Left out: Opus (Windows decodes it, but its MP4 reader refuses Opus in MP4) and Vorbis (no common MP4 mapping). If the MKV can't be remuxed (no HEVC/AVC/AV1 video, clusters of
   unknown size, encrypted), it is played directly as before. Set `DVPLAYER_REMUX=0` to always play MKV files directly.
 - FLAC: Windows decodes FLAC from the remuxed MP4 (16 and 24 bit tested), but lists the track as "(unsupported)"; it
   does the same for FLAC in MP4 files made by other tools.
@@ -202,6 +205,26 @@ profile 7 file, and use the HDR10+ metadata (SMPTE ST 2094-40, in the HEVC SEI o
   1/30 of a 10-bit code; the synthetic file plays in MKV and MP4 with every picture's metadata used and each scene's
   tone mapping switching on time. No real HDR10+ film was tried.
 
+## Dolby Vision profile 10 (AV1)
+Profile 10 is Dolby Vision on AV1 video: one layer, with the RPU in an ITU-T T.35 metadata OBU of each frame. Windows'
+Dolby Vision Extensions don't take it: their renderer registers only for profiles 5 and 8 (`dvhe.05`, `dvhe.08`) and
+9 (`dvav.09`), so Windows shows the base layer. DV Player shows profile 10 itself, the way it shows a composed
+profile 7 file:
+- The in-memory MP4 has no video track, so Windows plays only the audio. DV Player reads the AV1 frames from the MKV or
+  MP4 file, decodes them with Windows' AV1 decoder (AV1 Video Extension, hardware, Direct3D 11, P010; a temporal
+  delimiter is put in front of each frame, which Matroska and MP4 leave out), reads each frame's RPU with libdovi, and
+  maps the base layer with it on the GPU (the composer of profile 7, without an enhancement layer). It is shown as
+  HDR10 with the same tone mapping (BT.2390 from the shot's peak, RPU level 1).
+- This needs an audio track (whose clock drives the picture) and a base layer DV Player converts as YCbCr: 10.1
+  (HDR10), 10.2 (SDR) and 10.4 (HLG). Otherwise Windows plays the file and shows the base layer: profile 10.0 has none
+  that looks right (its IPT signal is not converted), as with profile 5 without Dolby Vision. If DV Player can't start
+  its decoder, Windows plays the file the same way and the status line says why.
+- Tested: synthetic 4K profile 10.1 files made with FFmpeg (SVT-AV1 with `-dolbyvision`) from a profile 8.1 HEVC
+  file, one with a fixed RPU and one whose level 1 changes every second: every frame's RPU is read, the composing,
+  level 1 and display metadata equal the HEVC original's, and the first picture composes like the HEVC one (mean
+  difference 0.3 %, the lossy re-encode). In MKV and MP4 all 96 pictures were shown, none dropped. No real
+  profile 10 film was tried.
+
 ## Refresh rate in full screen
 In full screen, DV Player sets the display's refresh rate so that every picture is shown for the same time, and puts
 the desktop's rate back when you leave full screen or close the player. On a 60 Hz display a 23.976 fps film otherwise
@@ -265,7 +288,8 @@ The ⓘ button (or I) opens three columns:
   player shows "Dolby Vision active" when the file is a DV MP4 (or a remuxed DV MKV) and Windows has loaded its
   Dolby Vision plugin; for DV in an MKV played directly it names the base layer that is shown instead.
 - "Dolby Vision profile 7 (FEL) composed by DV Player, shown as HDR10" while DV Player composes the picture itself,
-  and "HDR10+ rendered by DV Player, tone mapped scene by scene" while it shows an HDR10+ video.
+  "Dolby Vision profile 10 (AV1) rendered by DV Player, shown as HDR10" while it shows profile 10, and "HDR10+ rendered
+  by DV Player, tone mapped scene by scene" while it shows an HDR10+ video.
 - "MKV remuxed to MP4 by DV Player" is shown while an MKV plays through the remuxer, and "Audio: TrueHD → FLAC"
   (for example) while a converted track plays.
 
@@ -277,7 +301,7 @@ The ⓘ button (or I) opens three columns:
 - Subtitles are drawn by the app as XAML elements over the video, so an offset can be applied: embedded text
   tracks and image tracks (PGS / VobSub, which Windows decodes into bitmaps) via `TimedMetadataTrack`, and
   external subtitle files parsed by the app. Text subtitles are shown on a translucent box (WinUI has no text outline).
-- Dolby Vision profile 7 composed, and HDR10+ shown, by DV Player (`Fel\`): Vortice (Direct3D 11, DXGI, the shader compiler, Media
+- Dolby Vision profile 7 composed, and profile 10 and HDR10+ shown, by DV Player (`Fel\`): Vortice (Direct3D 11, DXGI, the shader compiler, Media
   Foundation) for the decoders, the compute shaders (`Composer.hlsl`) and the swap chain (`Present.hlsl`).
 - Diagnostics: set the environment variable `DVPLAYER_LOG=1` to write `%TEMP%\DVPlayer.log`.
   `DVPLAYER_FEL_DUMP=<folder>` writes the composed planes of the first three pictures of a composed profile 7 file.
@@ -290,7 +314,7 @@ The ⓘ button (or I) opens three columns:
   no DTS decoder, although it reports the track as supported. Such tracks are labelled "(no sound: Windows can't
   decode DTS)". Media Player has the same problem. In remuxed MKV files they are converted (see above).
 - Other audio codecs Windows can't decode show as "(unsupported)".
-- Composed profile 7 and HDR10+ shown by DV Player: after a seek the picture catches up from the key frame before the target while the sound already
+- Composed profile 7, and profile 10 and HDR10+ shown by DV Player: after a seek the picture catches up from the key frame before the target while the sound already
   plays (a fraction of a second); the subtitle and audio offsets work as usual.
 
 ## Licence

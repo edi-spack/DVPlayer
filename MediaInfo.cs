@@ -176,11 +176,25 @@ internal static class MediaInfo
             string p = c[1] switch { 66 => "Baseline", 77 => "Main", 100 => "High", 110 => "High 10", 122 => "High 4:2:2", _ => $"profile {c[1]}" };
             return $"{name} {p} @ level {c[3] / 10.0:0.#}";
         }
+        if (t.CodecId == "V_AV1" && c is { Length: >= 4 } && c[0] == 0x81)
+        {
+            // av1C: seq_profile (3 bits), seq_level_idx_0 (5 bits), then seq_tier_0
+            int profile = c[1] >> 5, level = c[1] & 31;
+            string p = profile switch { 0 => "Main", 1 => "High", 2 => "Professional", _ => $"profile {profile}" };
+            return $"{name} {p} @ level {(level == 31 ? "unconstrained" : $"{2 + (level >> 2)}.{level & 3}")}, {((c[2] & 0x80) != 0 ? "High" : "Main")} tier";
+        }
         return name;
     }
 
     private static string? BitDepthAndChroma(MkvTrack t)
     {
+        if (t.CodecId == "V_AV1" && t.CodecPrivate is { Length: >= 4 } a && a[0] == 0x81)
+        {
+            // av1C byte 2: tier, high_bitdepth, twelve_bit, monochrome, chroma_subsampling_x, chroma_subsampling_y
+            int bits = (a[2] & 0x40) == 0 ? 8 : (a[2] & 0x20) != 0 ? 12 : 10;
+            string sampling = (a[2] & 0x10) != 0 ? "4:0:0" : (a[2] & 0x0C) switch { 0x0C => "4:2:0", 0x08 => "4:2:2", _ => "4:4:4" };
+            return $"{bits} bit, {sampling}";
+        }
         if (t.CodecId != "V_MPEGH/ISO/HEVC" || t.CodecPrivate is not { Length: > 18 } c) return null;
         string chroma = (c[16] & 3) switch { 0 => "4:0:0", 1 => "4:2:0", 2 => "4:2:2", _ => "4:4:4" };
         return $"{(c[17] & 7) + 8} bit, {chroma}";
@@ -200,7 +214,7 @@ internal static class MediaInfo
 
     public static string DvProfileName(int profile, int compat) => profile switch
     {
-        8 => $"8.{compat}",
+        8 or 10 => $"{profile}.{compat}",
         _ => profile.ToString(CultureInfo.InvariantCulture),
     };
 

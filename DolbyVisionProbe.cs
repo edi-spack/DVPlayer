@@ -19,6 +19,7 @@ internal static class DolbyVisionProbe
         public string BaseLayer => Profile switch
         {
             5 => "no compatible base layer (colours will look wrong)",
+            10 when Compatibility == 0 => "no compatible base layer (colours will look wrong)",
             8 or 10 => Compatibility switch
             {
                 1 => "HDR10 base layer",

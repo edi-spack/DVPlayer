@@ -31,6 +31,8 @@ internal sealed class FelFrame
 ///   paired by time and queued;
 ///   a render thread takes the picture due at MediaPlayer's position, composes it on the GPU (GpuComposer), and
 ///   draws it into a swap chain shown by a SwapChainPanel, as HDR10 (or SDR when Windows HDR is off).
+/// Dolby Vision profile 10 (AV1; Windows' Dolby Vision plugin does not take it) goes the same way with one AV1
+/// decoder: its RPU, in a metadata OBU of each frame, maps the base layer as profile 8's does.
 /// An HDR10+ video (one layer, no RPU) goes the same way with one decoder: its picture is the base layer as it is,
 /// tone mapped with the HDR10+ metadata of each scene (SMPTE ST 2094-40) instead of the static HDR10 metadata.
 /// </summary>
@@ -53,8 +55,10 @@ internal sealed class FelSession : IDisposable
     private readonly object _ctxLock = new();
     private readonly IMFDXGIDeviceManager _manager;
     private readonly HevcDecoder _blDecoder;
-    private readonly HevcDecoder? _elDecoder; // Dolby Vision only
+    private readonly HevcDecoder? _elDecoder; // Dolby Vision profile 7 only
     private readonly bool _dolbyVision;
+    private readonly bool _av1;                // Dolby Vision profile 10: AV1, one layer, the RPU in a metadata OBU
+    private readonly byte[] _av1ConfigObus;    // the sequence header from av1C, for key frames that lack one
     private readonly DisplayMetadata _staticDisplay; // the track's HDR10 metadata, for pictures without an RPU
     private readonly GpuComposer _composer;
 
@@ -115,6 +119,8 @@ internal sealed class FelSession : IDisposable
     public bool Hdr => _hdr;
     /// <summary>False for an HDR10+ video (one layer, no RPU).</summary>
     public bool DolbyVision => _dolbyVision;
+    /// <summary>The Dolby Vision profile shown: 7 (two HEVC layers) or 10 (AV1), or 0 for HDR10+.</summary>
+    public int Profile => !_dolbyVision ? 0 : _av1 ? 10 : 7;
     /// <summary>The tone mapping of the picture shown last (for the info dialog).</summary>
     public string ToneMapping => _toneMapping;
     /// <summary>The HDR10+ metadata of the picture shown last, or null.</summary>
@@ -137,11 +143,22 @@ internal sealed class FelSession : IDisposable
         _clock = clock;
         _track = remux.VideoTrack;
         _dolbyVision = !remux.RendersHdr10Plus;
+        _av1 = _track.CodecId == "V_AV1";
         _staticDisplay = StaticDisplay(_track);
         _shift = remux.Shift;
-        _parameterSets = Nal.ParameterSets(_track.CodecPrivate);
-        _chromaLocation = _parameterSets.Where(ps => ps.Length > 2 && Nal.Type(ps[0]) == 33).Select(Nal.ChromaLocation).FirstOrDefault();
-        _lengthSize = _track.CodecPrivate is { Length: > 21 } c ? (c[21] & 3) + 1 : 4;
+        if (_av1)
+        {
+            _parameterSets = new();
+            _av1ConfigObus = _track.CodecPrivate is { Length: > 4 } cp ? cp[4..] : Array.Empty<byte>();
+            _chromaLocation = Obu.ChromaLocation(_track.CodecPrivate);
+        }
+        else
+        {
+            _parameterSets = Nal.ParameterSets(_track.CodecPrivate);
+            _av1ConfigObus = Array.Empty<byte>();
+            _chromaLocation = _parameterSets.Where(ps => ps.Length > 2 && Nal.Type(ps[0]) == 33).Select(Nal.ChromaLocation).FirstOrDefault();
+        }
+        _lengthSize = !_av1 && _track.CodecPrivate is { Length: > 21 } c ? (c[21] & 3) + 1 : 4;
         Width = _track.PixelWidth;
         Height = _track.PixelHeight;
         Aspect = _track.DisplayWidth > 0 && _track.DisplayHeight > 0 ? _track.DisplayWidth / (double)_track.DisplayHeight
@@ -167,8 +184,8 @@ internal sealed class FelSession : IDisposable
             _ctx = _device.ImmediateContext;
             _manager = MediaFactory.MFCreateDXGIDeviceManager();
             _manager.ResetDevice(_device);
-            _blDecoder = new HevcDecoder(_manager, Width, Height, "base layer");
-            if (_dolbyVision) _elDecoder = new HevcDecoder(_manager, Math.Max(2, Width / 2), Math.Max(2, Height / 2), "enhancement layer");
+            _blDecoder = new HevcDecoder(_manager, Width, Height, "base layer", _av1 ? HevcDecoder.FormatAv1 : HevcDecoder.FormatHevc);
+            if (_dolbyVision && !_av1) _elDecoder = new HevcDecoder(_manager, Math.Max(2, Width / 2), Math.Max(2, Height / 2), "enhancement layer");
             _composer = new GpuComposer(_device);
 
             string source = GpuComposer.Shader("Present.hlsl");
@@ -183,7 +200,7 @@ internal sealed class FelSession : IDisposable
             _source.Dispose();
             throw;
         }
-        AppLog.Write($"fel: {(_dolbyVision ? "Dolby Vision profile 7" : "HDR10+")}, {Width}x{Height}, chroma location {_chromaLocation}, decoder {_blDecoder.Name}, frame {_frameTicks / 1e4:F3} ms, shift {_shift}");
+        AppLog.Write($"fel: {(!_dolbyVision ? "HDR10+" : _av1 ? "Dolby Vision profile 10 (AV1)" : "Dolby Vision profile 7")},{Width}x{Height}, chroma location {_chromaLocation}, decoder {_blDecoder.Name}, frame {_frameTicks / 1e4:F3} ms, shift {_shift}");
     }
 
     // ---------------------------------------------------------------- UI thread
@@ -343,6 +360,7 @@ internal sealed class FelSession : IDisposable
     /// <summary>One access unit: base layer and enhancement layer to their decoders, the RPU parsed.</summary>
     private void Feed(MkvFrame f)
     {
+        if (_av1) { FeedAv1(f); return; }
         _blBytes.SetLength(0);
         _elBytes.SetLength(0);
         long time = ToTicks(f.Timestamp);
@@ -374,6 +392,39 @@ internal sealed class FelSession : IDisposable
                 _blBytes.Write(f.Buffer, off, len);
             }
         }
+        Submit(time, rpu, rpuSeen, composer, display, hdr10Plus);
+    }
+
+    /// <summary>
+    /// One AV1 temporal unit (Dolby Vision profile 10): a temporal delimiter in front, as the decoder expects (Matroska
+    /// and MP4 leave it out), the sequence header from the configuration record on a key frame that has none, and the
+    /// RPU read from its metadata OBU. The frame goes to the decoder unchanged (the decoder ignores the metadata).
+    /// </summary>
+    private void FeedAv1(MkvFrame f)
+    {
+        _blBytes.SetLength(0);
+        _elBytes.SetLength(0);
+        long time = ToTicks(f.Timestamp);
+        ComposerMetadata? composer = null;
+        DisplayMetadata? display = null;
+        bool rpu = false, rpuSeen = false;
+        _blBytes.Write(Obu.TemporalDelimiterObu);
+        if (f.Key && _av1ConfigObus.Length > 0 && !Obu.StartsWithSequenceHeader(f.Buffer, f.Offset, f.Length))
+            _blBytes.Write(_av1ConfigObus);
+        _blBytes.Write(f.Buffer, f.Offset, f.Length);
+        foreach (var (off, len) in Obu.DolbyVisionRpus(f.Buffer, f.Offset, f.Length))
+        {
+            if (rpuSeen) break; // one per picture
+            rpuSeen = true;
+            rpu = DoviRpu.ParseAv1(f.Buffer.AsSpan(off, len), out composer, out display, out string error);
+            if (!rpu) Refused($"RPU: {error}");
+        }
+        Submit(time, rpu, rpuSeen, composer, display, null);
+    }
+
+    /// <summary>The access unit's layers to the decoders, with its metadata kept for when its pictures come out.</summary>
+    private void Submit(long time, bool rpu, bool rpuSeen, ComposerMetadata? composer, DisplayMetadata? display, Hdr10PlusMetadata? hdr10Plus)
+    {
         // A picture without HDR10+ metadata keeps that of the scene before it.
         if (hdr10Plus != null) _lastHdr10Plus = hdr10Plus;
         if (rpu)
