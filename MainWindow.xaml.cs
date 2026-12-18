@@ -29,6 +29,8 @@ public sealed partial class MainWindow : Window
 {
     internal static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts" };
     private static readonly TimeSpan SkipStep = TimeSpan.FromSeconds(10);
+    // "DV Player (v2.0.4)": the version is <Version> in DVPlayer.csproj.
+    private static readonly string AppTitle = AppTitleWithVersion();
 
     private readonly MediaPlayer _player;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _timer;
@@ -97,6 +99,7 @@ public sealed partial class MainWindow : Window
     public MainWindow(string? initialFile)
     {
         InitializeComponent();
+        Title = AppTitle;
         _audioTarget = LoadAudioTarget();
         _p7Mode = LoadProfile7Mode();
         _renderHdr10Plus = LoadHdr10PlusMode();
@@ -291,7 +294,7 @@ public sealed partial class MainWindow : Window
             _item = item;
 
             if (restore == null) FindSidecarSubtitles(path);
-            Title = $"{Path.GetFileName(path)} — DV Player";
+            Title = $"{Path.GetFileName(path)} — {AppTitle}";
             StatusText.Text = "Opening…";
             EmptyHint.Visibility = Visibility.Collapsed;
             SeekSlider.IsEnabled = BackButton.IsEnabled = ForwardButton.IsEnabled = true;
@@ -718,6 +721,12 @@ public sealed partial class MainWindow : Window
         Array a => string.Join(",", a.Cast<object>()),
         _ => v.ToString() ?? "",
     };
+
+    private static string AppTitleWithVersion()
+    {
+        var v = typeof(MainWindow).Assembly.GetName().Version;
+        return v == null ? "DV Player" : $"DV Player (v{v.Major}.{v.Minor}.{v.Build})";
+    }
 
     private static readonly Dictionary<Guid, string> KnownSubtypes = new()
     {
