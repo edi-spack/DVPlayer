@@ -62,6 +62,14 @@ internal interface IRemuxSource : IDisposable
     List<(long Time, long ClusterOffset)> Cues { get; }
     /// <summary>A cluster's frames; each track's in decode order.</summary>
     List<MkvFrame> ReadFrames(int clusterIndex);
+    /// <summary>
+    /// Where one track's frames in a cluster are in the file, found without reading them: (timestamp, offset, length),
+    /// in decode order. Null if they can't be read in place (laced or compressed frames, or frames put together from
+    /// two tracks): read the cluster with <see cref="ReadFrames"/> then.
+    /// </summary>
+    List<(long Time, long Offset, int Length)>? Locate(int clusterIndex, ulong track);
+    /// <summary>Reads part of the file (less at its end).</summary>
+    byte[] ReadAt(long offset, int count);
 }
 
 /// <summary>
@@ -412,6 +420,50 @@ internal sealed class MkvFile : IRemuxSource
     }
 
     // ---------------------------------------------------------------- cluster contents
+
+    public List<(long Time, long Offset, int Length)>? Locate(int clusterIndex, ulong trackNumber)
+    {
+        var track = Tracks.FirstOrDefault(t => t.Number == trackNumber);
+        if (track == null || track.StripHeader != null || track.Zlib || track.Encrypted) return null;
+        var c = Clusters[clusterIndex];
+        var (_, _, clusterHeader) = ReadHeaderAt(c.Offset);
+        if (clusterHeader == 0) return null;
+        var frames = new List<(long, long, int)>();
+        long clusterTs = c.Timestamp;
+        // Walk the cluster's elements by their headers, and a block group's too, skipping their data.
+        var pending = new Stack<(long Start, long End)>();
+        pending.Push((c.Offset + clusterHeader, c.Offset + c.Size));
+        while (pending.Count > 0)
+        {
+            var (p, end) = pending.Pop();
+            while (p < end)
+            {
+                // The element header (up to 12 bytes) and, for a block, its own header (track, timecode, flags).
+                var b = ReadAt(p, 24);
+                int idLen = Ebml.ReadId(b, out uint id);
+                if (idLen == 0) return null;
+                int sizeLen = Ebml.ReadSize(b.AsSpan(idLen), out long size);
+                if (sizeLen == 0 || size < 0 || p + idLen + sizeLen + size > end) return null;
+                long data = p + idLen + sizeLen;
+                int h = idLen + sizeLen;
+                if (id == IdTimestamp) clusterTs = (long)Ebml.UInt(ReadAt(data, (int)size));
+                else if (id == 0xA0) { pending.Push((data + size, end)); end = data + size; p = data; continue; }
+                else if (id is 0xA3 or 0xA1)
+                {
+                    int n = Ebml.ReadSize(b.AsSpan(h), out long number);
+                    if (n == 0 || h + n + 3 > b.Length) return null;
+                    if ((ulong)number == trackNumber)
+                    {
+                        if (((b[h + n + 2] >> 1) & 3) != 0) return null; // laced
+                        short rel = (short)((b[h + n] << 8) | b[h + n + 1]);
+                        frames.Add((clusterTs + rel, data + n + 3, (int)(size - n - 3)));
+                    }
+                }
+                p = data + size;
+            }
+        }
+        return frames;
+    }
 
     /// <summary>Reads a whole cluster and splits it into frames, in file order.</summary>
     public List<MkvFrame> ReadFrames(int clusterIndex)

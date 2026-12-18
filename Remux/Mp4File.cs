@@ -84,7 +84,7 @@ internal sealed class Mp4File : IRemuxSource
         }
     }
 
-    private byte[] ReadAt(long offset, int count)
+    public byte[] ReadAt(long offset, int count)
     {
         var buf = new byte[count];
         int read = 0;
@@ -675,6 +675,15 @@ internal sealed class Mp4File : IRemuxSource
     }
 
     // ---------------------------------------------------------------- cluster contents
+
+    public List<(long Time, long Offset, int Length)>? Locate(int clusterIndex, ulong track)
+    {
+        var t = _tracks.FirstOrDefault(x => x.Info.Number == track);
+        if (t == null || t.IsText || t.Enhancement != null) return null; // dual-track Dolby Vision: the RPUs are in the other track
+        var frames = new List<(long, long, int)>();
+        for (int i = t.ClusterStart[clusterIndex]; i < t.ClusterStart[clusterIndex + 1]; i++) frames.Add((t.Pts(i), t.Offsets[i], t.Sizes[i]));
+        return frames;
+    }
 
     public List<MkvFrame> ReadFrames(int clusterIndex)
     {

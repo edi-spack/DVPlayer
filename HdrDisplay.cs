@@ -10,6 +10,35 @@ namespace DVPlayer;
 /// </summary>
 internal static class HdrDisplay
 {
+    /// <summary>
+    /// The peak brightness in nits that the display showing most of the window reports (DXGI), if HDR is on for it;
+    /// null if it is off, or the display reports no peak.
+    /// </summary>
+    public static double? HdrPeakNits(IntPtr hwnd)
+    {
+        try
+        {
+            IntPtr monitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+            using var factory = Vortice.DXGI.DXGI.CreateDXGIFactory1<Vortice.DXGI.IDXGIFactory1>();
+            for (uint a = 0; factory.EnumAdapters1(a, out var adapter).Success; a++)
+                using (adapter)
+                    for (uint o = 0; adapter.EnumOutputs(o, out var output).Success; o++)
+                        using (output)
+                        {
+                            using var output6 = output.QueryInterfaceOrNull<Vortice.DXGI.IDXGIOutput6>();
+                            if (output6 == null) continue;
+                            var d = output6.Description1;
+                            if (d.Monitor != monitor) continue;
+                            return d.ColorSpace == Vortice.DXGI.ColorSpaceType.RgbFullG2084NoneP2020 && d.MaxLuminance > 50 ? d.MaxLuminance : null;
+                        }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"display peak: {ex.Message}");
+        }
+        return null;
+    }
+
     /// <summary>Whether the display showing most of the window supports HDR and has it on; null if unknown.</summary>
     public static (bool Supported, bool Enabled)? StateForWindow(IntPtr hwnd)
     {

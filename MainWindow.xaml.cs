@@ -69,6 +69,11 @@ public sealed partial class MainWindow : Window
     private MkvToMp4Stream? _remux;
     private Fel.FelSession? _fel;          // Dolby Vision profile 7 / 10 or HDR10+ shown by DV Player (the MP4 then has no video)
     private string? _felError;             // why composing didn't start or stopped
+    // The brightness graph's scan of the current file (null if it has no Dolby Vision metadata to graph): kept, with
+    // what it has read, until another file is opened, so that it goes on where it stopped when the dialog opens again.
+    private BrightnessScan? _brightness;
+    private string? _brightnessPath;
+    private Task _brightnessRun = Task.CompletedTask;
     private Profile7Mode _p7Mode;
     private bool _renderHdr10Plus;         // HDR10+ videos shown by DV Player with their per-scene metadata
     private bool _matchRefresh;            // full screen: the display's refresh rate matched to the video
@@ -181,6 +186,7 @@ public sealed partial class MainWindow : Window
         DisplayRefresh.Restore();
         _player.Dispose();
         _remux?.Dispose();
+        _brightness?.Dispose();
         Updates.InstallDownloadedOnExit();
     }
 
@@ -261,6 +267,12 @@ public sealed partial class MainWindow : Window
             while (_incomingRemuxImages.TryDequeue(out _)) { }
             path = Path.GetFullPath(path); // StorageFile rejects forward slashes
             _path = path;
+            if (_brightnessPath != path)
+            {
+                _brightness?.Dispose();
+                _brightness = null;
+                _brightnessPath = null;
+            }
             if (restore == null) _externalSubs.Clear();
             ClearActiveSubtitles();
             _videoInfo = "";
@@ -1585,26 +1597,43 @@ public sealed partial class MainWindow : Window
         if (_dialogOpen || Root.XamlRoot == null) return;
         if (_path == null) { await ShowMessageAsync("No file open", "Open a video to see its details."); return; }
         _dialogOpen = true;
+        using var scanCancel = new CancellationTokenSource(); // the brightness scan reads only while the dialog is open
+        BrightnessGraph? graph = null;
         try
         {
             string path = _path;
             var playback = PlaybackInfo();      // now, before anything changes
             var transformations = TransformationInfo();
-            var details = await Task.Run(() => FileInfoSections(path));
+            var detailsTask = Task.Run(() => FileInfoSections(path));
+            var scan = await BrightnessScanAsync(path);
+            var details = await detailsTask;
             details.AddRange(ExternalSubtitleInfo());
             if (_item != null && details.Count == 1) details.AddRange(WindowsStreamInfo());
 
-            // Three columns side by side; in a narrow window, one under the other.
+            // Three columns side by side; in a narrow window, one under the other. Above them, for a Dolby Vision
+            // file, the graph of its brightness, across the whole width.
             double width = Math.Min(1500, Math.Max(360, Root.ActualWidth - 80));
             bool stacked = width < 760;
             var grid = new Grid { ColumnSpacing = 28, RowSpacing = 24, Width = width - 64 };
             var columns = new[] { ("File Details", details), ("Transformations", transformations), ("Playback", playback) };
+            int firstRow = 0;
+            if (scan != null)
+            {
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                double? displayNits = _fel is { Hdr: true } fel ? fel.DisplayNits : HdrDisplay.HdrPeakNits(_hwnd);
+                graph = new BrightnessGraph(scan, () => _player.PlaybackSession.Position, displayNits);
+                Grid.SetColumnSpan(graph, stacked ? 1 : columns.Length);
+                grid.Children.Add(graph);
+                firstRow = 1;
+                if (!scan.Done) _brightnessRun = Task.Run(() => scan.Run(scanCancel.Token));
+            }
+            if (!stacked) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             for (int i = 0; i < columns.Length; i++)
             {
                 if (stacked) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
                 else grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 var column = InfoColumn(columns[i].Item1, columns[i].Item2);
-                if (stacked) Grid.SetRow(column, i); else Grid.SetColumn(column, i);
+                if (stacked) Grid.SetRow(column, firstRow + i); else { Grid.SetColumn(column, i); Grid.SetRow(column, firstRow); }
                 grid.Children.Add(column);
             }
             var dialog = new ContentDialog
@@ -1625,9 +1654,28 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
+            scanCancel.Cancel();
+            graph?.Stop();
             _dialogOpen = false;
             FocusVideo();
         }
+    }
+
+    /// <summary>
+    /// The brightness scan of the file, opened the first time the dialog shows it (null if it has no Dolby Vision
+    /// metadata to graph). A run stopped by the dialog closing is waited for, so that the next one goes on from it.
+    /// </summary>
+    private async Task<BrightnessScan?> BrightnessScanAsync(string path)
+    {
+        if (_brightnessPath != path)
+        {
+            _brightness?.Dispose();
+            _brightness = await Task.Run(() => BrightnessScan.Open(path));
+            _brightnessPath = path;
+            if (_path != path) { _brightness?.Dispose(); _brightness = null; _brightnessPath = null; return null; }
+        }
+        await _brightnessRun;
+        return _brightness;
     }
 
     private static StackPanel InfoColumn(string title, List<InfoSection> sections)

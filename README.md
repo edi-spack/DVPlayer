@@ -279,6 +279,18 @@ The ⓘ button (or I) opens three columns:
   profile) or what is shown instead, the display's HDR state, the selected audio track as decoded and the selected
   subtitles.
 
+Above the columns, for a Dolby Vision file (HEVC or AV1, in MKV or MP4), a **brightness graph of the whole film**
+drawn from its Dolby Vision metadata: for every point in time the brightest pixel (level 1 max, the orange area) and
+the average (level 1 avg, the blue line), on a PQ scale in nits. A dashed line marks the display's peak when HDR is
+on, and a white line where playback is. Pointing at the graph shows the values at that time, and a line below sums
+the film up: the brightest shot and when it comes, the mean of the frames' averages, the number of scenes, the
+mastering display and the share of frames brighter than the display (which DV Player or Windows tone maps). DV Player
+reads only the RPUs, not the pictures: the end of each HEVC frame, where the RPU NAL unit is, or the start of each
+AV1 one, where its metadata OBU is. So a 27 GB, 2¼-hour film takes about 25 s from disk, or 6 s if it is already in
+the file cache. The graph grows while it reads. It reads only while the dialog is open and carries on where it
+stopped when the dialog opens again; the result is kept until another file is opened. Files without a Dolby Vision
+configuration record (as ffmpeg writes MP4) are recognised by an RPU in their first frames. It needs libdovi.
+
 `DVPlayer.exe --info input result.txt` writes the first two columns as text, without playing anything.
 `DVPlayer.exe --subs file result.txt` shows how a subtitle file is read (and saves the first pictures as PNG).
 

@@ -95,6 +95,12 @@ internal sealed class DisplayMetadata
 }
 
 /// <summary>
+/// The level 1 metadata of one picture: the darkest, average and brightest pixel of its shot as 12-bit PQ codes,
+/// whether a new scene starts with it, and the mastering display's peak (12-bit PQ).
+/// </summary>
+internal readonly record struct RpuLevel1(ushort Min, ushort Avg, ushort Max, bool SceneStart, ushort SourceMaxPq);
+
+/// <summary>
 /// Reads Dolby Vision RPUs with libdovi (quietvoid's dovi_tool library, MIT, the same dovi.dll the profile 7 → 8.1
 /// conversion uses), through its C API: dovi_rpu_get_header, dovi_rpu_get_data_mapping and dovi_rpu_get_vdr_dm_data.
 /// </summary>
@@ -365,6 +371,34 @@ internal static unsafe class DoviRpu
                 finally { _freeDm(dm); }
             }
             return true;
+        }
+        finally { _free(rpu); }
+    }
+
+    /// <summary>
+    /// Reads only the brightness metadata of an RPU (an HEVC NAL unit of type 62, or with <paramref name="av1"/> the
+    /// T.35 payload of an AV1 metadata OBU): level 1 and the scene refresh flag, without the composing metadata.
+    /// False if the RPU can't be read or has no level 1.
+    /// </summary>
+    public static bool ReadLevel1(ReadOnlySpan<byte> data, bool av1, out RpuLevel1 level1)
+    {
+        level1 = default;
+        if (!Available || (av1 && _parseObu == null)) return false;
+        IntPtr rpu;
+        fixed (byte* b = data) rpu = av1 ? _parseObu(b, (nuint)data.Length) : _parse(b, (nuint)data.Length);
+        if (rpu == IntPtr.Zero) return false;
+        try
+        {
+            if (_error(rpu) != IntPtr.Zero) return false;
+            VdrDm* dm = _dm(rpu);
+            if (dm == null) return false;
+            try
+            {
+                if (dm->Dm.Level1 == null) return false;
+                level1 = new RpuLevel1(dm->Dm.Level1[0], dm->Dm.Level1[2], dm->Dm.Level1[1], dm->SceneRefreshFlag != 0, dm->SourceMaxPq);
+                return true;
+            }
+            finally { _freeDm(dm); }
         }
         finally { _free(rpu); }
     }
