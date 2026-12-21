@@ -30,7 +30,7 @@ public sealed partial class MainWindow : Window
 {
     internal static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts" };
     private static readonly TimeSpan SkipStep = TimeSpan.FromSeconds(10);
-    // "DV Player (v2.0.5)": the version is <Version> in DVPlayer.csproj.
+    // "DV Player (v2.1.0)": the version is <Version> in DVPlayer.csproj.
     private static readonly string AppTitle = AppTitleWithVersion();
 
     private readonly MediaPlayer _player;
