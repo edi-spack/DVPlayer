@@ -60,6 +60,8 @@ The app icon (`Assets\DVPlayer.ico`) is drawn by `Assets\make-icon.ps1`; run it 
 The control bar has the file and track buttons on the left, the transport in the centre and volume and window
 buttons on the right, with the seek bar above and the status line below. The audio, subtitle and volume buttons open
 a panel above the bar. The window can be made as narrow as 600 pixels (at 100 % scaling) and the bar still fits.
+While a video plays, in a window or in full screen, the screen stays on (no dimming, screen saver or sleep), as
+in other video players; paused, Windows' normal screen timeout applies again.
 
 | Action | Mouse | Keyboard |
 |---|---|---|
@@ -74,6 +76,7 @@ a panel above the bar. The window can be made as narrow as 600 pixels (at 100 % 
 | Fullscreen | fullscreen button or double-click video | F / F11, Esc to leave |
 | Window buttons in fullscreen (minimize, exit full screen in place of maximize, close) | move the pointer to the top edge of the screen | |
 | Open file | open button, drag & drop | Ctrl+O |
+| Stream a video from a web address (see "Streaming") | "Stream from URL…" on the start screen, or drag a link onto the window | Ctrl+U |
 | File, transformation and playback details | ⓘ button | I |
 
 Previous goes back to the start of the video; within its first 3 seconds it opens the previous video in the folder
@@ -239,6 +242,45 @@ judders (pictures alternately shown 2 and 3 times).
   moment while the display switches. The info dialog says what was done; `DVPLAYER_LOG=1` logs it.
 - Tested: the choice on typical TV and monitor mode lists, and the switch and restore on a 240 Hz display put at 60 Hz
   (24 and 23.976 fps both switched to 240 Hz and back).
+
+## Streaming
+DV Player can play an MKV or MP4 file from an http or https address while it downloads, with everything a local file
+gets: Dolby Vision (profile 7 composed or converted, profile 10, HDR10+), audio conversion, subtitles and the info
+dialog. **Stream from URL…** on the start screen (or Ctrl+U, or dropping a link on the window) asks for the address; an
+address on the clipboard is filled in. It can also be given on the command line (`DVPlayer.exe https://…`).
+- The server must be able to send parts of a file (HTTP range requests), as web servers, NAS devices and media
+  servers' direct links do; otherwise DV Player says so. Logins aren't asked for: an access token in the address works.
+- DV Player reads the file itself (`Streaming\HttpCache.cs`), in blocks of 1 MB kept in memory, shared by everything
+  that reads it. A download in the background keeps the part after the playback position filled, up to 1 GB ahead
+  (`DVPLAYER_STREAM_BUFFER_MB` changes it), also while the video is paused; 256 MB before the position are kept for
+  going back. Reading ahead uses one long request, the fastest way over the internet; a jump elsewhere is read with
+  requests of its own until the download catches up.
+- The seek bar shows how far the video has been downloaded (a lighter bar after the playback position). When playback
+  is about to run out, DV Player pauses it and shows **Buffering…** with a progress bar, the download speed and the
+  megabytes needed, then goes on by itself: once 4 seconds are downloaded ahead, twice that if it ran out again within a
+  minute (up to 30 seconds). Pausing while it buffers leaves the video paused; the download goes on.
+- All waiting is shown in the same place, the panel in the middle of the window: **Connecting…** (the first request),
+  **Opening…** (until the picture first moves) and **Buffering…** (whenever the picture stands still although the video
+  is meant to play, also when Windows itself waits for more data; with a moving bar, as Windows doesn't say how much it
+  needs). A short wait, such as after a seek, shows nothing. Files on the computer use the same panel, if they are slow
+  to open.
+- Opening needs few requests: an MKV is indexed from its cues (one read) instead of one read per cluster, so a piece
+  of the virtual MP4 runs from one key frame to the next; an MP4 needs its index (moov), wherever it is. Playback can
+  start once the first piece is there, so a file with key frames far apart (some re-encodes put them 10 seconds apart;
+  Blu-ray remuxes about 1 second) starts later on a slow connection. An MKV without cues is indexed cluster by cluster,
+  which over the internet takes minutes.
+- An MP4 is always remuxed when streamed (a local one plays directly unless it needs DV Player), so that DV Player
+  reads it itself. A fragmented MP4, and anything that isn't MKV or MP4, is streamed by Windows directly, without the
+  read-ahead.
+- The brightness graph is built only from what has played (from the data already downloaded for it; nothing is
+  downloaded for the graph), so it fills in as the video plays.
+- Subtitle files next to the video aren't looked for (a local folder has nothing to do with a streamed video), and
+  Previous / Next don't go to other files. Subtitle files can still be loaded or dropped.
+- The info dialog's Playback column says how far ahead it is downloaded and how fast it downloads.
+- Tested with a test server limiting the speed and adding 60 ms to every request: the 27 GB MP4 film opens in 2–5 s
+  (its 9 MB index and the first second), and an 8-minute MKV with 10-second pieces in 5 s at 100 Mbit/s; every frame
+  read over HTTP was identical to the local file (MKV and MP4); at 25 Mbit/s for a 33 Mbit/s file, playback paused for
+  data at 10, 20 and 51 seconds, waiting a little longer each time.
 
 ## Audio conversion
 Windows has no DTS or TrueHD decoder (it only has "IEC-61937 converters" that pass the bitstream to an AV receiver

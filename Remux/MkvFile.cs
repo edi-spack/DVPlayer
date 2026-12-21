@@ -1,5 +1,5 @@
 using System.IO.Compression;
-using Microsoft.Win32.SafeHandles;
+using DVPlayer.Streaming;
 
 namespace DVPlayer.Remux;
 
@@ -70,6 +70,12 @@ internal interface IRemuxSource : IDisposable
     List<(long Time, long Offset, int Length)>? Locate(int clusterIndex, ulong track);
     /// <summary>Reads part of the file (less at its end).</summary>
     byte[] ReadAt(long offset, int count);
+    /// <summary>The file's bytes (a local file, or a streamed one).</summary>
+    ByteSource Bytes { get; }
+    /// <summary>Where a cluster's data starts in the file (for a streamed file: where to read ahead from).</summary>
+    long FileOffset(int clusterIndex);
+    /// <summary>True if a cluster's frames can be read without waiting for the network (always, for a local file).</summary>
+    bool IsCached(int clusterIndex);
 }
 
 /// <summary>
@@ -81,10 +87,11 @@ internal sealed class MkvFile : IRemuxSource
     public string Container => "MKV";
     public List<(string Key, string Value)> General { get; } = new();
     private const uint IdEbml = 0x1A45DFA3, IdSegment = 0x18538067, IdInfo = 0x1549A966, IdTracks = 0x1654AE6B,
-        IdCues = 0x1C53BB6B, IdCluster = 0x1F43B675, IdTimestamp = 0xE7;
+        IdCues = 0x1C53BB6B, IdCluster = 0x1F43B675, IdTimestamp = 0xE7, IdSeekHead = 0x114D9B74, IdTags = 0x1254C367;
 
-    private readonly SafeFileHandle _file;
+    private readonly ByteSource _bytes;
 
+    public ByteSource Bytes => _bytes;
     public long FileLength { get; }
     public long SegmentDataStart { get; private set; }
     public ulong TimestampScale { get; private set; } = 1_000_000; // ns per timestamp unit
@@ -94,27 +101,26 @@ internal sealed class MkvFile : IRemuxSource
     /// <summary>Video key frames listed in Cues: (time in units, absolute cluster offset).</summary>
     public List<(long Time, long ClusterOffset)> Cues { get; } = new();
 
-    private MkvFile(string path)
+    private MkvFile(ByteSource bytes)
     {
-        _file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
-        FileLength = RandomAccess.GetLength(_file);
+        _bytes = bytes;
+        FileLength = bytes.Length;
     }
 
-    public void Dispose() => _file.Dispose();
+    public void Dispose() => _bytes.Dispose();
 
     public byte[] ReadAt(long offset, int count)
     {
         count = (int)Math.Max(0, Math.Min(count, FileLength - offset));
         var buf = new byte[count];
-        int read = 0;
-        while (read < count)
-        {
-            int n = RandomAccess.Read(_file, buf.AsSpan(read), offset + read);
-            if (n <= 0) break;
-            read += n;
-        }
+        int read = _bytes.Read(buf, offset);
         return read == count ? buf : buf[..read];
     }
+
+    public long FileOffset(int clusterIndex) => Clusters[clusterIndex].Offset;
+
+    public bool IsCached(int clusterIndex) =>
+        _bytes.IsCached(Clusters[clusterIndex].Offset, Clusters[clusterIndex].Offset + Clusters[clusterIndex].Size);
 
     private (uint Id, long Size, int HeaderLength) ReadHeaderAt(long offset)
     {
@@ -128,7 +134,7 @@ internal sealed class MkvFile : IRemuxSource
 
     public static MkvFile Open(string path)
     {
-        var mkv = new MkvFile(path);
+        var mkv = new MkvFile(ByteSource.Open(path));
         try
         {
             mkv.ReadStructure();
@@ -152,8 +158,11 @@ internal sealed class MkvFile : IRemuxSource
         SegmentDataStart = pos + hl;
         long segEnd = size == Ebml.UnknownSize ? FileLength : Math.Min(FileLength, SegmentDataStart + size);
 
-        // Walk the top-level elements. Clusters are only indexed (one small read each).
+        // Walk the top-level elements. Clusters are only indexed (one small read each). A streamed file is indexed
+        // from its cues instead (one read for all of them), since a read per cluster would take minutes.
+        var seekHead = new Dictionary<uint, long>();
         pos = SegmentDataStart;
+        bool streamed = _bytes.IsStreamed;
         while (pos < segEnd)
         {
             (id, size, hl) = ReadHeaderAt(pos);
@@ -164,12 +173,19 @@ internal sealed class MkvFile : IRemuxSource
                 size = segEnd - pos - hl;
             }
             long dataStart = pos + hl;
+            if (id == IdCluster && streamed)
+            {
+                streamed = false;
+                if (IndexFromCues(pos, segEnd, seekHead)) break;
+                AppLog.Write("mkv: the streamed file has no usable cue index; reading the header of every cluster (slow over the internet)");
+            }
             switch (id)
             {
+                case IdSeekHead when size < 1024 * 1024: ParseSeekHead(ReadAt(dataStart, (int)size), seekHead); break;
                 case IdInfo: ParseInfo(ReadAt(dataStart, (int)size)); break;
                 case IdTracks: ParseTracks(ReadAt(dataStart, (int)size)); break;
                 case IdCues when size < 64 * 1024 * 1024: ParseCues(ReadAt(dataStart, (int)size)); break;
-                case 0x1254C367 when size < 16 * 1024 * 1024: ParseTags(ReadAt(dataStart, (int)size)); break; // Tags
+                case IdTags when size < 16 * 1024 * 1024: ParseTags(ReadAt(dataStart, (int)size)); break;
                 case IdCluster: Clusters.Add(new MkvCluster(pos, hl + size, ReadClusterTimestamp(dataStart, size))); break;
             }
             pos = dataStart + size;
@@ -191,6 +207,62 @@ internal sealed class MkvFile : IRemuxSource
                     }
             }
             catch (Exception) { } // keep the cluster start
+        }
+    }
+
+    /// <summary>
+    /// Builds the cluster index from the cues: each cluster a cue points to starts a piece that runs to the next one
+    /// (a cluster without a key frame, which no cue points to, joins the piece before it; <see cref="ReadFrames"/> reads
+    /// every cluster in a piece). A piece's time is its cue's, the time of its first key frame. False if the file has
+    /// no cues to build it from.
+    /// </summary>
+    private bool IndexFromCues(long firstCluster, long segEnd, Dictionary<uint, long> seekHead)
+    {
+        // The cues and tags are usually after the clusters, found through the seek head (or a second one it lists).
+        if (!seekHead.ContainsKey(IdCues) && seekHead.TryGetValue(IdSeekHead, out long second) && second > firstCluster
+            && ReadHeaderAt(second) is { Id: IdSeekHead, Size: > 0 and < 1024 * 1024 } sh)
+            ParseSeekHead(ReadAt(second + sh.HeaderLength, (int)sh.Size), seekHead);
+        if (Cues.Count == 0 && seekHead.TryGetValue(IdCues, out long cues) && ReadHeaderAt(cues) is { Id: IdCues, Size: > 0 and < 64 * 1024 * 1024 } c)
+            ParseCues(ReadAt(cues + c.HeaderLength, (int)c.Size));
+        if (seekHead.TryGetValue(IdTags, out long tags) && tags > firstCluster && ReadHeaderAt(tags) is { Id: IdTags, Size: > 0 and < 16 * 1024 * 1024 } t)
+            ParseTags(ReadAt(tags + t.HeaderLength, (int)t.Size));
+        var starts = Cues.Where(q => q.ClusterOffset >= firstCluster && q.ClusterOffset < segEnd)
+            .GroupBy(q => q.ClusterOffset).Select(g => (Offset: g.Key, Time: g.Min(q => q.Time))).OrderBy(x => x.Offset).ToList();
+        if (starts.Count == 0 || ReadHeaderAt(starts[^1].Offset).Id != IdCluster) return false;
+        if (starts[0].Offset != firstCluster)
+        {
+            var (_, size, hl) = ReadHeaderAt(firstCluster);
+            starts.Insert(0, (firstCluster, Math.Min(starts[0].Time, ReadClusterTimestamp(firstCluster + hl, size))));
+        }
+        // The clusters end where the first element after them starts (cues, tags, ...), or with the segment.
+        long end = segEnd;
+        foreach (var p in seekHead.Values)
+            if (p > starts[^1].Offset && p < end) end = p;
+        long time = 0;
+        for (int i = 0; i < starts.Count; i++)
+        {
+            long next = i + 1 < starts.Count ? starts[i + 1].Offset : end;
+            time = Math.Max(time, starts[i].Time);
+            Clusters.Add(new MkvCluster(starts[i].Offset, next - starts[i].Offset, time));
+        }
+        AppLog.Write($"mkv: streamed file indexed from its cues: {Clusters.Count:N0} pieces");
+        return true;
+    }
+
+    /// <summary>The seek head's entries: element ID → position in the file (clusters left out).</summary>
+    private void ParseSeekHead(byte[] b, Dictionary<uint, long> into)
+    {
+        foreach (var seek in Ebml.Children(b, 0, b.Length))
+        {
+            if (seek.Id != 0x4DBB) continue;
+            uint id = 0;
+            long position = -1;
+            foreach (var e in Ebml.Children(b, seek.DataStart, seek.End))
+            {
+                if (e.Id == 0x53AB) foreach (byte x in Ebml.Data(b, e)) id = id << 8 | x;
+                else if (e.Id == 0x53AC) position = (long)Ebml.UInt(Ebml.Data(b, e));
+            }
+            if (id != 0 && id != IdCluster && position >= 0) into.TryAdd(id, SegmentDataStart + position);
         }
     }
 
@@ -426,13 +498,12 @@ internal sealed class MkvFile : IRemuxSource
         var track = Tracks.FirstOrDefault(t => t.Number == trackNumber);
         if (track == null || track.StripHeader != null || track.Zlib || track.Encrypted) return null;
         var c = Clusters[clusterIndex];
-        var (_, _, clusterHeader) = ReadHeaderAt(c.Offset);
-        if (clusterHeader == 0) return null;
         var frames = new List<(long, long, int)>();
         long clusterTs = c.Timestamp;
-        // Walk the cluster's elements by their headers, and a block group's too, skipping their data.
+        // Walk the clusters' elements by their headers, and a block group's too, skipping their data. (A streamed
+        // file's piece may hold more than one cluster; see IndexFromCues.)
         var pending = new Stack<(long Start, long End)>();
-        pending.Push((c.Offset + clusterHeader, c.Offset + c.Size));
+        pending.Push((c.Offset, c.Offset + c.Size));
         while (pending.Count > 0)
         {
             var (p, end) = pending.Pop();
@@ -447,7 +518,7 @@ internal sealed class MkvFile : IRemuxSource
                 long data = p + idLen + sizeLen;
                 int h = idLen + sizeLen;
                 if (id == IdTimestamp) clusterTs = (long)Ebml.UInt(ReadAt(data, (int)size));
-                else if (id == 0xA0) { pending.Push((data + size, end)); end = data + size; p = data; continue; }
+                else if (id is 0xA0 or IdCluster) { pending.Push((data + size, end)); end = data + size; p = data; continue; }
                 else if (id is 0xA3 or 0xA1)
                 {
                     int n = Ebml.ReadSize(b.AsSpan(h), out long number);
@@ -474,13 +545,17 @@ internal sealed class MkvFile : IRemuxSource
         var frames = new List<MkvFrame>();
         var tracks = Tracks.ToDictionary(t => t.Number);
 
-        // The cluster element itself: skip its header.
-        int idLen = Ebml.ReadId(buf, out _);
-        int sizeLen = Ebml.ReadSize(buf.AsSpan(idLen), out _);
-        int start = idLen + sizeLen;
-        long clusterTs = c.Timestamp;
+        // A cluster (or, in a streamed file, a piece of clusters; see IndexFromCues).
+        foreach (var cluster in Ebml.Children(buf, 0, buf.Length))
+        {
+            if (cluster.Id == IdCluster) ReadClusterFrames(buf, cluster, c.Timestamp, tracks, frames);
+        }
+        return frames;
+    }
 
-        foreach (var e in Ebml.Children(buf, start, buf.Length))
+    private static void ReadClusterFrames(byte[] buf, Ebml.Element cluster, long clusterTs, Dictionary<ulong, MkvTrack> tracks, List<MkvFrame> frames)
+    {
+        foreach (var e in Ebml.Children(buf, cluster.DataStart, cluster.End))
         {
             if (e.Id == IdTimestamp) clusterTs = (long)Ebml.UInt(Ebml.Data(buf, e));
             else if (e.Id == 0xA3) ParseBlock(buf, e.DataStart, e.DataLength, clusterTs, simple: true, hasReference: false, duration: -1, tracks, frames);
@@ -498,7 +573,6 @@ internal sealed class MkvFile : IRemuxSource
                 if (block is { } bl) ParseBlock(buf, bl.DataStart, bl.DataLength, clusterTs, simple: false, hasRef, duration, tracks, frames);
             }
         }
-        return frames;
     }
 
     private static void ParseBlock(byte[] buf, int start, int length, long clusterTs, bool simple, bool hasReference, long duration,

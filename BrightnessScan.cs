@@ -12,6 +12,10 @@ namespace DVPlayer;
 /// the first few of each AV1 one (where its metadata OBU is), so a film is read in a small part of the time its size
 /// would take. It runs in the background and can be stopped: <see cref="Run"/> goes on where the last run stopped.
 /// </para>
+/// <para>
+/// A streamed file is never downloaded for the graph: <see cref="Run"/> then reads only the clusters playback has
+/// reached, from what was downloaded for it, so the graph fills in as the video plays.
+/// </para>
 /// </summary>
 internal sealed class BrightnessScan : IDisposable
 {
@@ -28,7 +32,8 @@ internal sealed class BrightnessScan : IDisposable
     private readonly double _unitSeconds;
     private readonly object _lock = new();
     private readonly List<Frame> _frames = new();
-    private int _nextCluster, _misses;
+    private readonly bool[] _scanned;      // clusters read
+    private int _scannedCount, _nextCluster, _misses;
     private bool _wholeFrames, _running, _disposed;
 
     public string Path { get; }
@@ -41,8 +46,10 @@ internal sealed class BrightnessScan : IDisposable
     /// <summary>Video frames read that had no readable RPU.</summary>
     public int FramesWithout { get; private set; }
     public string? Error { get; private set; }
-    public bool Done => Error != null || _nextCluster >= _source.Clusters.Count;
-    public double Progress => _source.Clusters.Count == 0 ? 1 : Math.Min(1, (double)_nextCluster / _source.Clusters.Count);
+    public bool Done => Error != null || _scannedCount >= _source.Clusters.Count;
+    public double Progress => _source.Clusters.Count == 0 ? 1 : Math.Min(1, (double)_scannedCount / _source.Clusters.Count);
+    /// <summary>True for a streamed file: only what playback downloaded is read.</summary>
+    public bool Streamed => _source.Bytes.IsStreamed;
     public string Codec => _av1 ? "AV1" : "HEVC";
 
     private BrightnessScan(string path, IRemuxSource source, MkvTrack video)
@@ -54,6 +61,7 @@ internal sealed class BrightnessScan : IDisposable
         _lengthSize = video.CodecPrivate is { Length: > 21 } c && !_av1 ? (c[21] & 3) + 1 : 4;
         _unitSeconds = source.TimestampScale / 1e9;
         Duration = source.Duration * _unitSeconds;
+        _scanned = new bool[source.Clusters.Count];
     }
 
     /// <summary>
@@ -62,7 +70,7 @@ internal sealed class BrightnessScan : IDisposable
     /// </summary>
     public static BrightnessScan? Open(string path)
     {
-        string ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
+        string ext = Streaming.MediaPath.Extension(path);
         IRemuxSource? source = null;
         try
         {
@@ -99,8 +107,11 @@ internal sealed class BrightnessScan : IDisposable
         lock (_lock) return _frames.ToArray();
     }
 
-    /// <summary>Reads frames until the film is done, <paramref name="cancel"/> is set or the scan is disposed.</summary>
-    public void Run(CancellationToken cancel)
+    /// <summary>
+    /// Reads frames until the film is done, <paramref name="cancel"/> is set or the scan is disposed. A streamed file:
+    /// only up to <paramref name="playhead"/> (where playback is), and only what is already downloaded.
+    /// </summary>
+    public void Run(CancellationToken cancel, Func<TimeSpan>? playhead = null)
     {
         lock (_lock)
         {
@@ -108,14 +119,26 @@ internal sealed class BrightnessScan : IDisposable
             _running = true;
         }
         var started = DateTime.UtcNow;
-        int from = _nextCluster;
+        int from = _scannedCount;
         try
         {
-            while (!Done && !cancel.IsCancellationRequested && !_disposed)
+            if (Streamed)
             {
-                ReadCluster(_nextCluster);
-                _nextCluster++;
+                // What playback has reached and was downloaded, then again every second.
+                while (!Done && !cancel.IsCancellationRequested && !_disposed)
+                {
+                    double played = playhead?.Invoke().TotalSeconds ?? double.MaxValue;
+                    for (int c = 0; c < _scanned.Length && !cancel.IsCancellationRequested && !_disposed; c++)
+                    {
+                        if (_source.Clusters[c].Timestamp * _unitSeconds > played) break;
+                        if (!_scanned[c] && _source.IsCached(c)) Read(c);
+                    }
+                    cancel.WaitHandle.WaitOne(1000);
+                }
             }
+            else
+                for (; _nextCluster < _scanned.Length && !cancel.IsCancellationRequested && !_disposed; _nextCluster++)
+                    if (!_scanned[_nextCluster]) Read(_nextCluster);
         }
         catch (Exception ex)
         {
@@ -130,7 +153,7 @@ internal sealed class BrightnessScan : IDisposable
                 _running = false;
                 dispose = _disposed;
             }
-            AppLog.Write($"brightness: clusters {from}-{_nextCluster} of {_source.Clusters.Count} in {(DateTime.UtcNow - started).TotalSeconds:F1} s, "
+            AppLog.Write($"brightness: {_scannedCount - from} clusters ({_scannedCount} of {_source.Clusters.Count} read{(Streamed ? ", streamed" : "")}) in {(DateTime.UtcNow - started).TotalSeconds:F1} s, "
                 + $"{_frames.Count} frames, {FramesWithout} without an RPU{(_wholeFrames ? ", reading whole frames" : "")}");
             if (dispose) _source.Dispose();
         }
@@ -144,6 +167,13 @@ internal sealed class BrightnessScan : IDisposable
             if (_running) return; // Run disposes the file when it stops
         }
         _source.Dispose();
+    }
+
+    private void Read(int cluster)
+    {
+        ReadCluster(cluster);
+        _scanned[cluster] = true;
+        _scannedCount++;
     }
 
     private void ReadCluster(int cluster)

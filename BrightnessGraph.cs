@@ -202,29 +202,27 @@ internal sealed class BrightnessGraph : StackPanel
             _xAxis.Children.Add(label);
         }
 
-        var peak = new PointCollection();
-        var average = new PointCollection();
-        double firstX = -1, lastX = 0;
-        for (int c = 0; c < count; c++)
+        // One area and two lines per run of columns with frames: a streamed film has gaps where nothing was played.
+        for (int c = 0; c < count;)
         {
-            if (_columns[c].Count == 0) continue;
-            double x = c + 0.5;
-            if (firstX < 0) firstX = x;
-            lastX = x;
-            peak.Add(new Point(x, Y(_columns[c].Max)));
-            average.Add(new Point(x, Y(_columns[c].AverageSum / _columns[c].Count)));
-        }
-        if (peak.Count > 0)
-        {
+            if (_columns[c].Count == 0) { c++; continue; }
+            var peak = new PointCollection();
+            var average = new PointCollection();
+            double firstX = c + 0.5, lastX = firstX;
+            for (int gap = 0; c < count && gap <= 2; c++)
+            {
+                if (_columns[c].Count == 0) { gap++; continue; }
+                gap = 0;
+                lastX = c + 0.5;
+                peak.Add(new Point(lastX, Y(_columns[c].Max)));
+                average.Add(new Point(lastX, Y(_columns[c].AverageSum / _columns[c].Count)));
+            }
             var area = new PointCollection { new Point(firstX, h) };
             foreach (var p in peak) area.Add(p);
             area.Add(new Point(lastX, h));
-            _peakArea.Points = area;
-            _peakLine.Points = peak;
-            _averageLine.Points = average;
-            _plot.Children.Add(_peakArea);
-            _plot.Children.Add(_peakLine);
-            _plot.Children.Add(_averageLine);
+            _plot.Children.Add(new Polygon { Fill = _peakArea.Fill, Points = area });
+            _plot.Children.Add(new Polyline { Stroke = _peakLine.Stroke, StrokeThickness = _peakLine.StrokeThickness, StrokeLineJoin = PenLineJoin.Round, Points = peak });
+            _plot.Children.Add(new Polyline { Stroke = _averageLine.Stroke, StrokeThickness = _averageLine.StrokeThickness, StrokeLineJoin = PenLineJoin.Round, Points = average });
         }
         if (_displayNits is { } display)
         {
@@ -266,7 +264,7 @@ internal sealed class BrightnessGraph : StackPanel
         }
         string time = MediaInfo.Time(x / Math.Max(1, _plot.ActualWidth) * _duration);
         _readout.Text = best < 0
-            ? $"{time}: {(_scan.Done ? "no Dolby Vision metadata here" : "not read yet")}"
+            ? $"{time}: {(_scan.Done ? "no Dolby Vision metadata here" : _scan.Streamed ? "not played yet" : "not read yet")}"
             : $"{time}: brightest pixel {Nits(PqToNits(_columns[best].Max))} nits, average {Nits(PqToNits(_columns[best].AverageSum / _columns[best].Count))} nits";
     }
 
@@ -274,6 +272,7 @@ internal sealed class BrightnessGraph : StackPanel
     {
         if (_hovering) return;
         if (_scan.Error is { } error) _readout.Text = $"Stopped reading the metadata: {error}";
+        else if (!_scan.Done && _scan.Streamed) _readout.Text = $"Streamed: the graph fills in as the video plays, from the Dolby Vision metadata ({_scan.Codec}) of what has been played ({_scan.Progress:P0} of the film so far). Nothing is downloaded for it.";
         else if (!_scan.Done) _readout.Text = $"Reading the Dolby Vision metadata of every frame ({_scan.Codec}): {_scan.Progress:P0}. Only the metadata is read, not the pictures.";
         else _readout.Text = _frames.Length == 0
             ? "No frame of this video has Dolby Vision brightness metadata (level 1)."

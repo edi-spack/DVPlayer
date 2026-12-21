@@ -29,6 +29,7 @@ internal enum Profile7Mode
 internal sealed class MkvToMp4Stream : Stream
 {
     private const long SlotPadding = 4096;
+    private const int TailRoom = 1 << 20; // a free box before the mfra (see the layout)
     private const int CacheSize = 4;
 
     private sealed class OutTrack
@@ -125,7 +126,7 @@ internal sealed class MkvToMp4Stream : Stream
     public string Description { get; }
     public string Container => _mkv.Container;
 
-    public static bool IsMp4(string path) => Path.GetExtension(path).ToLowerInvariant() is ".mp4" or ".m4v" or ".mov";
+    public static bool IsMp4(string path) => Streaming.MediaPath.Extension(path) is ".mp4" or ".m4v" or ".mov";
 
     /// <summary>Opens the file for remuxing, or returns null (with the reason) if it can't be remuxed.</summary>
     public static MkvToMp4Stream? TryOpen(string path, AudioTarget target, out string reason) =>
@@ -144,6 +145,9 @@ internal sealed class MkvToMp4Stream : Stream
         IRemuxSource? mkv = null;
         try
         {
+            // A streamed MP4 is always remuxed, so that DV Player reads it (and reads ahead) itself, except a
+            // fragmented one, whose index is spread over the whole file.
+            bool streamed = Streaming.MediaPath.IsUrl(path);
             if (IsMp4(path))
             {
                 // MP4 plays directly, except Dolby Vision profile 7, which Windows shows as HDR10: remuxed, it is
@@ -154,7 +158,7 @@ internal sealed class MkvToMp4Stream : Stream
                 static bool MaybeHdr10Plus(Mp4File f) =>
                     f.Tracks.FirstOrDefault(t => t.Type == MkvTrack.Video) is { CodecId: "V_MPEGH/ISO/HEVC", DvConfig: null };
                 static bool Profile10(Mp4File f) => f.Tracks.FirstOrDefault(t => t.Type == MkvTrack.Video) is { } v && RenderableProfile10(v);
-                var mp4 = Mp4File.Open(path, f => Profile7(f) || (hdr10Plus && MaybeHdr10Plus(f)) || (profile10 && Profile10(f)));
+                var mp4 = Mp4File.Open(path, f => (streamed && !f.Fragmented) || Profile7(f) || (hdr10Plus && MaybeHdr10Plus(f)) || (profile10 && Profile10(f)));
                 mkv = mp4;
                 if (Profile7(mp4))
                 {
@@ -166,8 +170,10 @@ internal sealed class MkvToMp4Stream : Stream
                     if (!mp4.Tracks.Any(t => t.Type == MkvTrack.Audio && t.Enabled && !t.Encrypted))
                         throw new NotSupportedException("Dolby Vision profile 10 without an audio track to drive the picture, so Windows plays it directly");
                 }
-                else if (!(hdr10Plus && MaybeHdr10Plus(mp4) && HasHdr10Plus(mp4, mp4.Tracks.First(t => t.Type == MkvTrack.Video))))
-                    throw new NotSupportedException("not Dolby Vision profile 7 or 10 or HDR10+, so Windows plays it directly");
+                else if (!(hdr10Plus && MaybeHdr10Plus(mp4) && HasHdr10Plus(mp4, mp4.Tracks.First(t => t.Type == MkvTrack.Video)))
+                         && !(streamed && !mp4.Fragmented))
+                    throw new NotSupportedException(streamed ? "a fragmented MP4, so Windows streams it directly"
+                                                             : "not Dolby Vision profile 7 or 10 or HDR10+, so Windows plays it directly");
             }
             else mkv = MkvFile.Open(path);
             var stream = new MkvToMp4Stream(mkv, target, p7, hdr10Plus, profile10);
@@ -326,6 +332,12 @@ internal sealed class MkvToMp4Stream : Stream
         for (int i = 0; i < clusters.Count; i++) _slotStart[i + 1] = _slotStart[i] + slotSizes[i];
 
         var tail = new BoxWriter();
+        // Empty room before the random access table: Windows reads the end of the file when it opens it (to find the
+        // table), and without this that read would fall in the last fragment, which means reading its cluster, a
+        // download of tens of MB for a streamed file before playback can start.
+        tail.U32(TailRoom);
+        tail.FourCC("free");
+        tail.Bytes(new byte[TailRoom - 8]);
         WriteMfra(tail);
         _tail = tail.ToArray();
 
@@ -562,16 +574,17 @@ internal sealed class MkvToMp4Stream : Stream
     public List<InfoSection> Transformations()
     {
         var list = new List<InfoSection>();
-        bool mp4 = _mkv.Container == "MP4";
+        bool mp4 = _mkv.Container == "MP4", streamed = _mkv.Bytes.IsStreamed;
         list.Add(new InfoSection("Container")
             .Add("Conversion", (mp4 ? "MP4" : "Matroska (MKV)") + " → fragmented MP4, built in memory while playing (no temporary file)")
             .Add("Why", RendersProfile10 ? "Windows plays the audio while DV Player shows the Dolby Vision profile 10 video, which Windows' Dolby Vision plugin does not take"
                       : mp4 && RendersHdr10Plus ? "Windows plays the audio while DV Player shows the HDR10+ video"
-                      : mp4 ? "Dolby Vision profile 7 must become profile 8.1, which means rewriting the frames"
+                      : mp4 && DolbyVisionConversion != null ? "Dolby Vision profile 7 must become profile 8.1, which means rewriting the frames"
+                      : mp4 && streamed ? "the file is streamed: DV Player reads it itself, to download ahead of playback"
                       : _tracks[0].DvConfig != null ? "Windows applies Dolby Vision only to MP4 files"
                       : _tracks.Any(t => t.Converter != null) ? "audio Windows can't decode is converted while playing, which needs DV Player to read the file"
                       : "DV Player reads Matroska itself, for a reliable seek index and all subtitle formats")
-            .Add("Fragments", $"{_mkv.Clusters.Count:N0} ({(mp4 ? "about a second each, starting at key frames" : "one per Matroska cluster")}); " +
+            .Add("Fragments", $"{_mkv.Clusters.Count:N0} ({(mp4 ? "a second or more each, starting at key frames" : streamed ? "one per cluster with a key frame, from the cue index, as the file is streamed" : "one per Matroska cluster")}); " +
                               "one moof + mdat per track, each built when Windows reads that part")
             .Add("Virtual MP4 size", MediaInfo.Bytes(Length))
             .Add("Seeking", "segment index (sidx) and random access table (mfra) written for the key frames"));
@@ -1170,6 +1183,52 @@ internal sealed class MkvToMp4Stream : Stream
 
     private TimeSpan UnitsToTime(long units) => TimeSpan.FromTicks((long)(units * (double)_mkv.TimestampScale / 100));
 
+    // ------------------------------------------------------------------ streaming
+
+    /// <summary>The cluster that plays at <paramref name="position"/>.</summary>
+    private int ClusterAt(TimeSpan position)
+    {
+        long units = (long)(position.Ticks * 100 / (double)_mkv.TimestampScale) - _shift;
+        var clusters = _mkv.Clusters;
+        int lo = 0, hi = clusters.Count - 1, c = 0;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) / 2;
+            if (clusters[mid].Timestamp <= units) { c = mid; lo = mid + 1; } else hi = mid - 1;
+        }
+        return c;
+    }
+
+    /// <summary>Where in the file playback at <paramref name="position"/> reads (where a streamed file is read ahead from).</summary>
+    public long FileOffsetAt(TimeSpan position) => _mkv.FileOffset(ClusterAt(position));
+
+    /// <summary>
+    /// How far playback can go from <paramref name="position"/> without waiting for the network: the start of the first
+    /// cluster after it that isn't downloaded (the end, if everything is).
+    /// </summary>
+    public TimeSpan BufferedUntil(TimeSpan position)
+    {
+        var clusters = _mkv.Clusters;
+        for (int c = ClusterAt(position); c < clusters.Count; c++)
+            if (!_mkv.IsCached(c)) return c == 0 ? TimeSpan.Zero : UnitsToTime(clusters[c].Timestamp + _shift);
+        return UnitsToTime((long)Math.Max(_mkv.Duration, clusters[^1].Timestamp) + _shift);
+    }
+
+    /// <summary>
+    /// The part of the file playback reads from <paramref name="from"/> to <paramref name="to"/>: from the start of the
+    /// cluster playing at the one to the end of the cluster playing at the other.
+    /// </summary>
+    public (long Start, long End) FileRange(TimeSpan from, TimeSpan to)
+    {
+        int a = ClusterAt(from), b = ClusterAt(to);
+        long start = _mkv.FileOffset(a);
+        long end = b + 1 < _mkv.Clusters.Count ? _mkv.FileOffset(b + 1) : _mkv.Bytes.Length;
+        return (start, Math.Max(start, end));
+    }
+
+    /// <summary>The video's length.</summary>
+    public TimeSpan VideoLength => UnitsToTime((long)Math.Max(_mkv.Duration, _mkv.Clusters[^1].Timestamp) + _shift);
+
     private static string DecodeText(string codec, ReadOnlySpan<byte> data)
     {
         string s = Encoding.UTF8.GetString(data);
@@ -1275,8 +1334,15 @@ internal sealed class MkvToMp4Stream : Stream
     public override void SetLength(long value) => throw new NotSupportedException();
     public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
+    /// <summary>
+    /// Makes reads that wait for the network fail at once (a streamed file), so that closing never waits on the
+    /// connection: a read holds the lock that <see cref="Dispose"/> takes. Safe from any thread.
+    /// </summary>
+    public void Abort() => _mkv.Bytes.Abort();
+
     protected override void Dispose(bool disposing)
     {
+        if (disposing) Abort();
         if (disposing)
             lock (_sync)
             {

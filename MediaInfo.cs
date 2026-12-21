@@ -22,11 +22,20 @@ internal static class MediaInfo
     {
         var sections = new List<InfoSection>();
         var general = new InfoSection("General");
-        var file = new FileInfo(path);
-        general.Add("File", file.Name).Add("Folder", file.DirectoryName);
-        long size = file.Exists ? file.Length : 0;
+        long size;
+        if (Streaming.MediaPath.IsUrl(path))
+        {
+            general.Add("File", Streaming.MediaPath.DisplayName(path)).Add("Streamed from", Streaming.MediaPath.ForLog(path));
+            size = source?.Bytes.Length ?? Streaming.HttpCache.Find(path)?.Length ?? 0;
+        }
+        else
+        {
+            var file = new FileInfo(path);
+            general.Add("File", file.Name).Add("Folder", file.DirectoryName);
+            size = file.Exists ? file.Length : 0;
+        }
         general.Add("Size", Bytes(size));
-        string ext = file.Extension.ToLowerInvariant();
+        string ext = Streaming.MediaPath.Extension(path);
         general.Add("Container", source?.Container switch
         {
             "MKV" => ext == ".webm" ? "WebM (Matroska)" : "Matroska (MKV)",

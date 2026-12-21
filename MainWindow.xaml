@@ -76,7 +76,39 @@
                         <TextBlock Text="Open video…" />
                     </StackPanel>
                 </Button>
+                <Button HorizontalAlignment="Center"
+                        Click="OnStreamClick"
+                        ToolTipService.ToolTip="Play an MKV or MP4 file from a web address, without downloading it first (Ctrl+U)">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE774;" FontSize="16" />
+                        <TextBlock Text="Stream from URL…" />
+                    </StackPanel>
+                </Button>
             </StackPanel>
+
+            <!-- A streamed video waiting for the network: how much of what it needs has arrived. -->
+            <Border x:Name="BufferingPanel"
+                    IsHitTestVisible="False"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Background="#C0000000"
+                    CornerRadius="8"
+                    Padding="20,14,20,16"
+                    Visibility="Collapsed">
+                <StackPanel Spacing="10" Width="260">
+                    <TextBlock x:Name="BufferingText"
+                               Foreground="White"
+                               HorizontalAlignment="Center"
+                               Typography.NumeralAlignment="Tabular"
+                               Text="Buffering…" />
+                    <ProgressBar x:Name="BufferingBar" Minimum="0" Maximum="1" Value="0" />
+                    <TextBlock x:Name="BufferingDetail"
+                               Foreground="#B0FFFFFF"
+                               HorizontalAlignment="Center"
+                               Style="{ThemeResource CaptionTextBlockStyle}"
+                               Typography.NumeralAlignment="Tabular" />
+                </StackPanel>
+            </Border>
         </Grid>
 
         <!-- Fullscreen title bar: appears when the pointer reaches the top edge of the screen. -->
@@ -201,6 +233,17 @@
                            Style="{ThemeResource CaptionTextBlockStyle}"
                            Typography.NumeralAlignment="Tabular"
                            Text="0:00:00" />
+                <!-- A streamed video: how far it has been downloaded, under the seek bar's track. -->
+                <Border x:Name="BufferedBar"
+                        Grid.Column="1"
+                        Height="4"
+                        Width="0"
+                        CornerRadius="2"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Center"
+                        Background="#99FFFFFF"
+                        IsHitTestVisible="False"
+                        Visibility="Collapsed" />
                 <Slider x:Name="SeekSlider"
                         Grid.Column="1"
                         VerticalAlignment="Center"

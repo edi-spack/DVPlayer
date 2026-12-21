@@ -37,7 +37,7 @@ internal static class DolbyVisionProbe
     {
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = Streaming.ByteSource.OpenStream(path);
             // MP4: the record is in the header ("moov"), which may be anywhere and larger than the chunks scanned below.
             if (FindMoov(fs) is var (moovStart, moovSize))
                 return Scan(ReadChunk(fs, moovStart, (int)moovSize));
@@ -55,7 +55,7 @@ internal static class DolbyVisionProbe
     }
 
     /// <summary>Position and size of an MP4 file's moov box (by walking the top-level boxes), or null.</summary>
-    private static (long, long)? FindMoov(FileStream fs)
+    private static (long, long)? FindMoov(Stream fs)
     {
         if (ReadChunk(fs, 0, 8) is not { Length: 8 } first || first[4] != 'f' || first[5] != 't' || first[6] != 'y' || first[7] != 'p') return null;
         for (long p = 0; p + 8 <= fs.Length;)
@@ -74,7 +74,7 @@ internal static class DolbyVisionProbe
         return null;
     }
 
-    private static byte[] ReadChunk(FileStream fs, long offset, int count)
+    private static byte[] ReadChunk(Stream fs, long offset, int count)
     {
         var buf = new byte[count];
         fs.Seek(offset, SeekOrigin.Begin);

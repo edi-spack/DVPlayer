@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
+using DVPlayer.Streaming;
 
 namespace DVPlayer.Remux;
 
@@ -38,8 +38,12 @@ internal sealed class Mp4File : IRemuxSource
             ((i + 1 < Dts.Length ? Dts[i + 1] : Dts[i] + (i > 0 ? Dts[i] - Dts[i - 1] : 0)) - Dts[i]) * Unit / Timescale;
     }
 
-    private readonly SafeFileHandle _file;
+    private readonly ByteSource _bytes;
     private readonly List<Track> _tracks = new();
+
+    public ByteSource Bytes => _bytes;
+    /// <summary>True if the file is fragmented (a header, then many moof + mdat pieces).</summary>
+    public bool Fragmented { get; private set; }
 
     public string Container => "MP4";
     public List<(string Key, string Value)> General { get; } = new();
@@ -61,17 +65,14 @@ internal sealed class Mp4File : IRemuxSource
     /// </summary>
     public bool EmbedEnhancementLayer { get; set; }
 
-    private Mp4File(string path)
-    {
-        _file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
-    }
+    private Mp4File(ByteSource bytes) => _bytes = bytes;
 
-    public void Dispose() => _file.Dispose();
+    public void Dispose() => _bytes.Dispose();
 
     /// <summary>Opens the file; with <paramref name="accept"/>, stops before reading the sample tables if it says no.</summary>
     public static Mp4File Open(string path, Func<Mp4File, bool>? accept = null)
     {
-        var mp4 = new Mp4File(path);
+        var mp4 = new Mp4File(ByteSource.Open(path));
         try
         {
             mp4.Load(accept);
@@ -87,14 +88,26 @@ internal sealed class Mp4File : IRemuxSource
     public byte[] ReadAt(long offset, int count)
     {
         var buf = new byte[count];
-        int read = 0;
-        while (read < count)
-        {
-            int n = RandomAccess.Read(_file, buf.AsSpan(read), offset + read);
-            if (n <= 0) throw new EndOfStreamException("MP4 file is truncated");
-            read += n;
-        }
+        if (_bytes.Read(buf, offset) < count) throw new EndOfStreamException("MP4 file is truncated");
         return buf;
+    }
+
+    /// <summary>Where a cluster's first sample is in the file.</summary>
+    public long FileOffset(int clusterIndex)
+    {
+        long first = long.MaxValue;
+        foreach (var t in _tracks)
+            if (t.ClusterStart[clusterIndex] < t.ClusterStart[clusterIndex + 1]) first = Math.Min(first, t.Offsets[t.ClusterStart[clusterIndex]]);
+        return first == long.MaxValue ? 0 : first;
+    }
+
+    public bool IsCached(int clusterIndex)
+    {
+        if (!_bytes.IsStreamed) return true;
+        foreach (var t in _tracks)
+            for (int i = t.ClusterStart[clusterIndex]; i < t.ClusterStart[clusterIndex + 1]; i++)
+                if (!_bytes.IsCached(t.Offsets[i], t.Offsets[i] + t.Sizes[i])) return false;
+        return true;
     }
 
     // ---------------------------------------------------------------- boxes
@@ -139,7 +152,7 @@ internal sealed class Mp4File : IRemuxSource
 
     private void Load(Func<Mp4File, bool>? accept)
     {
-        long length = RandomAccess.GetLength(_file);
+        long length = _bytes.Length;
         byte[]? moov = null;
         long firstMoof = -1;
         for (long p = 0; p + 8 <= length;)
@@ -181,6 +194,7 @@ internal sealed class Mp4File : IRemuxSource
             long duration = v1 ? (long)U64(moov, mvhd.Start + 24) : U32(moov, mvhd.Start + 16);
             if (movieTimescale > 0) Duration = duration * (double)Unit / movieTimescale;
         }
+        Fragmented = firstMoof >= 0;
         General.Add(("Layout", firstMoof >= 0 ? "fragmented (moof + mdat pieces)" : "regular (one index for the whole file)"));
 
         foreach (var trak in Children(moov, root.Start, root.End).Where(c => c.Type == "trak"))

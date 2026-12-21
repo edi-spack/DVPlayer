@@ -22,6 +22,7 @@ using Windows.System;
 using Windows.UI.Core;
 using WinRT.Interop;
 using DVPlayer.Remux;
+using DVPlayer.Streaming;
 
 namespace DVPlayer;
 
@@ -29,7 +30,7 @@ public sealed partial class MainWindow : Window
 {
     internal static readonly string[] VideoExtensions = { ".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts" };
     private static readonly TimeSpan SkipStep = TimeSpan.FromSeconds(10);
-    // "DV Player (v2.0.4)": the version is <Version> in DVPlayer.csproj.
+    // "DV Player (v2.0.5)": the version is <Version> in DVPlayer.csproj.
     private static readonly string AppTitle = AppTitleWithVersion();
 
     private readonly MediaPlayer _player;
@@ -39,6 +40,29 @@ public sealed partial class MainWindow : Window
 
     private MediaPlaybackItem? _item;
     private string? _path;
+
+    // A streamed video (Streaming\HttpCache): its download, held while it is open, and the buffering state.
+    private HttpCache? _stream;
+    private bool _bufferWait;                 // paused by DV Player until enough has arrived to play on
+    private TimeSpan _resumeAhead = InitialResumeAhead;
+    private long _lastStall;
+    private int _streamTick;
+    private bool _connecting;                 // a streamed video's first request is under way
+    private bool _opening;                    // DV Player is reading the start of a file (to remux it) before Windows can
+
+    // Waiting shown in the middle of the window (any video): Windows opening it or waiting for data.
+    private string? _windowsWaiting;          // "Opening…" or "Buffering…" while it waits, else null
+    private int _videoNumber;                 // counts the videos opened (a failure reported for an earlier one is ignored)
+    private bool _closingVideo;               // the open video is being closed (its stopped reads make it fail)
+    private bool _playIntent;                 // the video is meant to play (played, not paused, not ended), whatever Windows' state
+    private string? _loadingWord;            // the panel's first word as last shown (for the log), null when hidden
+    private bool _started;                  // the video has played (its position has moved) since it was opened
+    private long _waitingSince, _lastPosMoved;
+    private TimeSpan _lastPos;
+    private CancellationTokenSource? _streamScan;  // the brightness scan of what has been downloaded
+    private string? _streamScanPath;
+    private Task<BrightnessScan?>? _streamScanOpen;
+    private static readonly TimeSpan InitialResumeAhead = TimeSpan.FromSeconds(4), MaxResumeAhead = TimeSpan.FromSeconds(30);
     private string _videoInfo = "";
     private string _fileInfo = "";
     private DolbyVisionProbe.Result? _fileDv;
@@ -132,8 +156,14 @@ public sealed partial class MainWindow : Window
         _player = new MediaPlayer { AutoPlay = false, RealTimePlayback = false, Volume = 1.0 };
         try { _player.CommandManager.IsEnabled = false; } catch { }
         _player.MediaOpened += (_, _) => Ui(OnMediaOpened);
-        _player.MediaEnded += (_, _) => Ui(UpdatePlayButton);
-        _player.MediaFailed += (_, e) => Ui(() => ShowMediaError(e));
+        _player.MediaEnded += (_, _) => Ui(() => { _playIntent = false; UpdatePlayButton(); });
+        _player.MediaFailed += (_, e) =>
+        {
+            // Only the open video's failure: the one being closed fails too when its reads are stopped.
+            int video = Volatile.Read(ref _videoNumber);
+            bool closing = Volatile.Read(ref _closingVideo);
+            Ui(() => { if (!closing && video == _videoNumber) ShowMediaError(e); });
+        };
         _player.PlaybackSession.PlaybackStateChanged += (s, _) =>
         {
             AppLog.Write($"state {s.PlaybackState} pos {s.Position}");
@@ -182,6 +212,8 @@ public sealed partial class MainWindow : Window
     {
         _timer.Stop();
         SetCursorVisible(true);
+        ScreenAwake.Set(false);
+        _remux?.Abort(); // nothing may wait on the network while closing
         _player.Pause();
         _player.Source = null;
         Video.SetMediaPlayer(null);
@@ -190,6 +222,9 @@ public sealed partial class MainWindow : Window
         _player.Dispose();
         _remux?.Dispose();
         _brightness?.Dispose();
+        StopStreamScan();
+        _stream?.Release();
+        _stream = null;
         Updates.InstallDownloadedOnExit();
     }
 
@@ -251,15 +286,245 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // ------------------------------------------------------------------ streaming
+
+    private void OnStreamClick(object sender, RoutedEventArgs e) => _ = AskForStreamAsync();
+
+    /// <summary>Asks for the address of a video to stream (an address on the clipboard is filled in), then opens it.</summary>
+    private async Task AskForStreamAsync()
+    {
+        if (_dialogOpen || Root.XamlRoot == null) return;
+        string suggestion = "";
+        try
+        {
+            var clip = Clipboard.GetContent();
+            if (clip.Contains(StandardDataFormats.Text) && (await clip.GetTextAsync()).Trim() is var text && MediaPath.IsUrl(text) && !text.Contains(' '))
+                suggestion = text;
+        }
+        catch { } // the clipboard may be busy
+        var box = new TextBox
+        {
+            Header = "Address of an MKV or MP4 file (http or https)",
+            PlaceholderText = "https://example.com/film.mkv",
+            Text = suggestion,
+            IsSpellCheckEnabled = false,
+            InputScope = new Microsoft.UI.Xaml.Input.InputScope { Names = { new InputScopeName(InputScopeNameValue.Url) } },
+        };
+        var note = new TextBlock
+        {
+            Text = "The video plays while it downloads, with Dolby Vision and everything else as for a local file. The server must "
+                 + "be able to send parts of the file (HTTP range requests), as web servers and NAS devices do.",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorSecondaryBrush"],
+        };
+        var dialog = new ContentDialog
+        {
+            Title = "Stream from URL",
+            Content = new StackPanel { Spacing = 12, Width = 460, Children = { box, note } },
+            PrimaryButtonText = "Stream",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = IsStreamAddress(suggestion),
+            XamlRoot = Root.XamlRoot,
+        };
+        box.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = IsStreamAddress(box.Text);
+        box.Loaded += (_, _) => { box.Focus(FocusState.Programmatic); box.SelectAll(); };
+        _dialogOpen = true;
+        ContentDialogResult result;
+        try { result = await dialog.ShowAsync(); }
+        finally { _dialogOpen = false; FocusVideo(); }
+        if (result == ContentDialogResult.Primary) OpenMedia(box.Text.Trim());
+    }
+
+    private static bool IsStreamAddress(string text) =>
+        MediaPath.IsUrl(text.Trim()) && Uri.TryCreate(text.Trim(), UriKind.Absolute, out var uri) && uri.Host.Length > 0;
+
+    /// <summary>
+    /// A streamed video, about 4 times a second: tells the download where playback is, shows how far it has been
+    /// downloaded on the seek bar, and pauses playback when it is about to run out of data, until enough has arrived
+    /// (longer each time it runs out again soon after).
+    /// </summary>
+    private void UpdateStreaming()
+    {
+        var stream = _stream;
+        if (stream == null) return;
+        if (_item == null)
+        {
+            // Opening: the remuxer reads the start of the file (its first key frame's piece) before Windows can begin.
+            ShowLoading("Opening…", double.NaN, Mbit(stream));
+            return;
+        }
+        var session = _player.PlaybackSession;
+        var pos = session.Position;
+        if (_remux is not { } remux)
+        {
+            // Windows streams it directly: show its own buffering.
+            double progress = session.PlaybackState == MediaPlaybackState.Buffering && session.BufferingProgress > 0 ? session.BufferingProgress : double.NaN;
+            ShowLoading(_windowsWaiting, progress, Mbit(stream));
+            ShowBuffered(session.DownloadProgress);
+            return;
+        }
+        stream.SetPlayhead(remux.FileOffsetAt(pos));
+        var length = remux.VideoLength;
+        var until = remux.BufferedUntil(pos);
+        if (until < pos) until = pos;
+        ShowBuffered(length > TimeSpan.Zero ? until / length : 0);
+        var ahead = until - pos;
+        bool atEnd = until >= length - TimeSpan.FromSeconds(0.5);
+        if (!_bufferWait)
+        {
+            // Windows opening the video, or waiting although the data is here (it reads ahead of the playback position).
+            ShowLoading(_windowsWaiting, double.NaN, Mbit(stream));
+            // Not by Windows' state: paused while stuck, it can go on saying Playing.
+            if (_playIntent && !atEnd && ahead < TimeSpan.FromSeconds(0.75))
+            {
+                long now = Environment.TickCount64;
+                if (_lastStall != 0 && now - _lastStall < 60_000)
+                    _resumeAhead = TimeSpan.FromTicks(Math.Min(MaxResumeAhead.Ticks, _resumeAhead.Ticks * 2));
+                _lastStall = now;
+                AppLog.Write($"stream: waiting for data at {pos:hh\\:mm\\:ss} ({ahead.TotalSeconds:F1} s downloaded ahead), until {_resumeAhead.TotalSeconds:F0} s are");
+                SetBuffering(true);
+                _player.Pause();
+            }
+            return;
+        }
+        // Progress: the bytes playback needs for the next seconds (a streamed MKV is downloaded in pieces from one key
+        // frame to the next, often 10 s, so counting seconds would jump from 0 to 100 %).
+        var (start, end) = remux.FileRange(pos, pos + _resumeAhead);
+        long have = stream.CachedBytes(start, end), need = Math.Max(1, end - start);
+        bool ready = atEnd || ahead >= _resumeAhead || have >= need;
+        double share = ready ? 1 : (double)have / need;
+        ShowLoading($"Buffering… {share:P0}", share, string.Join(" · ", new[] { Mbit(stream), $"{have / 1e6:0} of {need / 1e6:0} MB" }.Where(s => s.Length > 0)));
+        if (ready)
+        {
+            SetBuffering(false);
+            _player.Play();
+            UpdatePlayButton();
+            ShowLoading(_windowsWaiting, double.NaN, Mbit(stream)); // until Windows has started again
+        }
+    }
+
+    /// <summary>The download speed, or "" before anything has been measured.</summary>
+    private static string Mbit(HttpCache stream)
+    {
+        double mbit = stream.BytesPerSecond * 8 / 1e6;
+        if (mbit <= 0) return "";
+        return $"{mbit.ToString(mbit < 10 ? "0.0" : "0", System.Globalization.CultureInfo.CurrentCulture)} Mbit/s";
+    }
+
+    /// <summary>Enters or leaves the paused-for-buffering state.</summary>
+    private void SetBuffering(bool waiting)
+    {
+        _bufferWait = waiting;
+        if (!waiting) ShowLoading(null);
+        UpdatePlayButton();
+    }
+
+    /// <summary>
+    /// The one place connecting, opening and buffering are shown: the panel in the middle of the window, with
+    /// <paramref name="title"/> (null hides it), a progress bar (moving, without a share, for a progress of NaN: how
+    /// much is needed isn't known) and an optional line under it.
+    /// </summary>
+    private void ShowLoading(string? title, double progress = double.NaN, string detail = "")
+    {
+        string? word = title?.Split(' ')[0];
+        if (word != _loadingWord) AppLog.Write($"panel: {word ?? "hidden"} at {_player.PlaybackSession.Position:hh\\:mm\\:ss\\.f}");
+        _loadingWord = word;
+        BufferingPanel.Visibility = title != null ? Visibility.Visible : Visibility.Collapsed;
+        if (title == null) return;
+        BufferingBar.IsIndeterminate = double.IsNaN(progress);
+        BufferingBar.Value = double.IsNaN(progress) ? 0 : Math.Clamp(progress, 0, 1);
+        BufferingText.Text = title;
+        BufferingDetail.Text = detail;
+        BufferingDetail.Visibility = detail.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>
+    /// Every tick, for any video: whether Windows is opening it or waiting for data: its Opening or Buffering state,
+    /// or playing with the position standing still (reading a streamed video, Windows can stall without saying it
+    /// buffers). Gives "Opening…" until the video has started, "Buffering…" after, once the wait has lasted a moment
+    /// (a seek waits briefly, which needs no message); null if it isn't waiting.
+    /// </summary>
+    private string? WindowsWaiting()
+    {
+        var session = _player.PlaybackSession;
+        var state = session.PlaybackState;
+        var pos = session.Position;
+        long now = Environment.TickCount64;
+        if (!_playIntent || pos != _lastPos)
+        {
+            if (_playIntent && state == MediaPlaybackState.Playing && _lastPosMoved != 0) _started = true;
+            _lastPos = pos;
+            _lastPosMoved = now;
+        }
+        // Meant to play, but the picture stands still (also while Windows says Paused for a moment between buffering
+        // and playing, or after DV Player resumed, before Windows has started again).
+        bool stalled = _playIntent && now - _lastPosMoved >= 400;
+        bool waiting = _item == null ? _opening : stalled || state is MediaPlaybackState.Opening or MediaPlaybackState.Buffering;
+        if (!waiting)
+        {
+            _waitingSince = 0;
+            return null;
+        }
+        if (_waitingSince == 0) _waitingSince = now;
+        if (now - _waitingSince < 300) return null;
+        return _started ? "Buffering…" : "Opening…";
+    }
+
+    /// <summary>The downloaded part of a streamed video, under the seek bar's track (0 to 1).</summary>
+    private void ShowBuffered(double fraction)
+    {
+        const double Thumb = 18; // the track runs under the thumb's centre, from half a thumb in at either end
+        double w = SeekSlider.ActualWidth;
+        fraction = Math.Clamp(double.IsFinite(fraction) ? fraction : 0, 0, 1);
+        BufferedBar.Visibility = w > Thumb && fraction > 0 ? Visibility.Visible : Visibility.Collapsed;
+        BufferedBar.Width = fraction >= 1 ? w : Math.Max(0, fraction * (w - Thumb) + Thumb / 2);
+    }
+
+    /// <summary>
+    /// The brightness graph of a streamed video: read during playback from the clusters playback has reached (never
+    /// downloading for it), so it is ready, as far as the video has played, whenever the info dialog opens.
+    /// </summary>
+    private void StartStreamScan(string path)
+    {
+        StopStreamScan();
+        var cancel = new CancellationTokenSource();
+        _streamScan = cancel;
+        _streamScanPath = path;
+        _streamScanOpen = Task.Run(() =>
+        {
+            var scan = BrightnessScan.Open(path);
+            if (scan != null && !cancel.IsCancellationRequested)
+                _ = Task.Run(() => { scan.Run(cancel.Token, () => _player.PlaybackSession.Position); scan.Dispose(); }); // until the video is closed
+            else scan?.Dispose();
+            return cancel.IsCancellationRequested ? null : scan;
+        });
+    }
+
+    private void StopStreamScan()
+    {
+        _streamScan?.Cancel();
+        _streamScan = null;
+        _streamScanPath = null;
+        _streamScanOpen = null;
+    }
+
     private async void OpenMedia(string path, ReopenState? restore = null)
     {
         try
         {
             _restore = restore;
             if (restore == null) { _hdrOffered = false; _hdrKind = null; } // a reopen keeps what the user decided
+            _playIntent = false;
+            // Stop the old video's reads first: Windows (and the remuxer's lock) would otherwise wait for a read stuck on
+            // a slow or dead connection, freezing the window.
+            Volatile.Write(ref _closingVideo, true);
+            _remux?.Abort();
+            _item = null;
             _player.Pause();
             _player.Source = null;
-            _item = null;
+            Interlocked.Increment(ref _videoNumber);
+            Volatile.Write(ref _closingVideo, false);
             StopFel();
             _felError = null;
             _remux?.Dispose();
@@ -268,13 +533,25 @@ public sealed partial class MainWindow : Window
             _remuxImages.Clear();
             while (_incomingRemuxCues.TryDequeue(out _)) { }
             while (_incomingRemuxImages.TryDequeue(out _)) { }
-            path = Path.GetFullPath(path); // StorageFile rejects forward slashes
+            if (!MediaPath.IsUrl(path)) path = Path.GetFullPath(path); // StorageFile rejects forward slashes
             _path = path;
             if (_brightnessPath != path)
             {
                 _brightness?.Dispose();
                 _brightness = null;
                 _brightnessPath = null;
+            }
+            if (_streamScanPath != path) StopStreamScan();
+            SetBuffering(false);
+            _started = false;
+            _waitingSince = _lastPosMoved = 0;
+            _windowsWaiting = null;
+            BufferedBar.Visibility = Visibility.Collapsed;
+            _resumeAhead = InitialResumeAhead;
+            if (_stream != null && _stream.Url != path)
+            {
+                _stream.Release();
+                _stream = null;
             }
             if (restore == null) _externalSubs.Clear();
             ClearActiveSubtitles();
@@ -285,7 +562,26 @@ public sealed partial class MainWindow : Window
             OffsetBox.Value = restore?.Offset ?? 0;
             ResetTrackLists();
 
-            var source = await CreateSourceAsync(path);
+            if (MediaPath.IsUrl(path) && _stream == null)
+            {
+                // Streamed: the first request tells whether the server can send parts of the file.
+                StatusText.Text = "";
+                EmptyHint.Visibility = Visibility.Collapsed;
+                ShowLoading("Connecting…");
+                HttpCache stream;
+                _connecting = true;
+                try { stream = await Task.Run(() => HttpCache.Acquire(path)); }
+                finally { _connecting = false; }
+                if (_path != path) { stream.Release(); return; }
+                _stream = stream;
+            }
+            // Read ahead if DV Player will read the file itself (MKV and MP4), not if Windows streams it directly.
+            if (_stream != null) _stream.ReadingAhead = MediaPath.Extension(path) is ".mkv" or ".mk3d" or ".webm" || MkvToMp4Stream.IsMp4(path);
+
+            MediaSource source;
+            _opening = true;
+            try { source = await CreateSourceAsync(path); }
+            finally { _opening = false; }
             if (_path != path) { StopFel(); _remux?.Dispose(); _remux = null; return; } // another file was opened meanwhile
             var item = new MediaPlaybackItem(source);
             item.AudioTracksChanged += (_, _) => Ui(RefreshAudioTracks);
@@ -293,9 +589,11 @@ public sealed partial class MainWindow : Window
             item.VideoTracksChanged += (_, _) => Ui(RefreshVideoInfo);
             _item = item;
 
-            if (restore == null) FindSidecarSubtitles(path);
-            Title = $"{Path.GetFileName(path)} — {AppTitle}";
-            StatusText.Text = "Opening…";
+            // Subtitle files next to a streamed video's address can't be listed (and local ones wouldn't belong to it).
+            if (restore == null && !MediaPath.IsUrl(path)) FindSidecarSubtitles(path);
+            if (MediaPath.IsUrl(path) && _remux != null && _streamScanPath != path) StartStreamScan(path);
+            Title = $"{MediaPath.DisplayName(path)} — {AppTitle}";
+            StatusText.Text = ""; // filled in when the video's details are known; opening shows in the middle
             EmptyHint.Visibility = Visibility.Collapsed;
             SeekSlider.IsEnabled = BackButton.IsEnabled = ForwardButton.IsEnabled = true;
 
@@ -310,13 +608,25 @@ public sealed partial class MainWindow : Window
             }));
 
             _player.Source = item;
-            if (restore?.Playing != false) _player.Play();
+            if (restore?.Playing != false) { _playIntent = true; _player.Play(); }
             UpdatePlayButton();
             if (restore == null) UpdateFolderButtons();
         }
         catch (Exception ex)
         {
-            await ShowMessageAsync("Could not open the file", ex.Message);
+            if (MediaPath.IsUrl(path) && _path == path)
+            {
+                ShowLoading(null);
+                _path = null;
+                StatusText.Text = "";
+                EmptyHint.Visibility = _item == null ? Visibility.Visible : Visibility.Collapsed;
+                AppLog.Write($"stream: could not open {MediaPath.ForLog(path)}: {ex.Message}");
+                _stream?.Release();
+                _stream = null;
+                string reason = ex.Message.Length > 0 ? char.ToUpperInvariant(ex.Message[0]) + ex.Message[1..] : ex.Message;
+                await ShowMessageAsync("Could not stream the video", reason.EndsWith('.') ? reason : reason + ".");
+            }
+            else await ShowMessageAsync("Could not open the file", ex.Message);
         }
     }
 
@@ -326,7 +636,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private async Task<MediaSource> CreateSourceAsync(string path)
     {
-        string ext = Path.GetExtension(path).ToLowerInvariant();
+        string ext = MediaPath.Extension(path);
         _directReason = "";
         if ((ext is ".mkv" or ".mk3d" || MkvToMp4Stream.IsMp4(path)) && Environment.GetEnvironmentVariable("DVPLAYER_REMUX") != "0")
         {
@@ -359,6 +669,7 @@ public sealed partial class MainWindow : Window
                 remux.SubtitleCue += (track, cue) => _incomingRemuxCues.Enqueue((track, cue));
                 remux.ImageSubtitleCue += (track, cue) => _incomingRemuxImages.Enqueue((track, cue));
                 _remux = remux;
+                if (_stream != null) _stream.ReadingAhead = true; // DV Player reads the file: keep ahead of playback
                 return MediaSource.CreateFromStream(new RemuxRandomAccessStream(remux), "video/mp4");
             }
             AppLog.Write($"not remuxed, Windows plays the file directly: {reason}");
@@ -366,7 +677,13 @@ public sealed partial class MainWindow : Window
         }
         if (_directReason.Length == 0)
             _directReason = Environment.GetEnvironmentVariable("DVPLAYER_REMUX") == "0" ? "remuxing is turned off (DVPLAYER_REMUX=0)"
+                          : MediaPath.IsUrl(path) ? "not an MKV or MP4 file: Windows streams it directly"
                           : "not an MKV or MP4 file: Windows reads it directly";
+        if (MediaPath.IsUrl(path))
+        {
+            if (_stream != null) _stream.ReadingAhead = false; // Windows downloads it itself
+            return MediaSource.CreateFromUri(new Uri(path));
+        }
         var file = await StorageFile.GetFileFromPathAsync(path);
         return MediaSource.CreateFromStorageFile(file);
     }
@@ -499,7 +816,7 @@ public sealed partial class MainWindow : Window
         {
             var session = _player.PlaybackSession;
             var state = new ReopenState(session.Position, _item.AudioTracks.SelectedIndex, SubsList.SelectedItem as Choice, Offset,
-                                        session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening);
+                                        _playIntent);
             AppLog.Write($"HDR10+ {(render ? "rendered by DV Player" : "left to Windows")}; reopening at {state.Position}");
             OpenMedia(_path, state);
         }
@@ -524,7 +841,7 @@ public sealed partial class MainWindow : Window
         {
             var session = _player.PlaybackSession;
             var state = new ReopenState(session.Position, _item.AudioTracks.SelectedIndex, SubsList.SelectedItem as Choice, Offset,
-                                        session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening);
+                                        _playIntent);
             AppLog.Write($"profile 7 mode -> {mode}; reopening at {state.Position}");
             OpenMedia(_path, state);
         }
@@ -600,7 +917,7 @@ public sealed partial class MainWindow : Window
         {
             var session = _player.PlaybackSession;
             var state = new ReopenState(session.Position, _item.AudioTracks.SelectedIndex, SubsList.SelectedItem as Choice, Offset,
-                                        session.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening);
+                                        _playIntent);
             AppLog.Write($"audio conversion format -> {target}; reopening at {state.Position}");
             OpenMedia(_path, state);
         }
@@ -614,6 +931,9 @@ public sealed partial class MainWindow : Window
             ? "\n\nMake sure \"HEVC Video Extensions\" and \"Dolby Vision Extensions\" are installed from the Microsoft Store."
             : "";
         StatusText.Text = "Playback failed";
+        _playIntent = false;
+        ShowLoading(null);
+        UpdatePlayButton();
         _ = ShowMessageAsync("Playback failed", $"{e.Error}\n{e.ErrorMessage}\nCode: {hr}{hint}");
     }
 
@@ -666,7 +986,7 @@ public sealed partial class MainWindow : Window
             if (a >= 0 && a < _remux.AudioTrackNumbers.Count && _remux.ConversionLabels.TryGetValue(_remux.AudioTrackNumbers[a], out var label))
                 parts.Add($"Audio: {label}");
         }
-        StatusText.Text = parts.Count > 0 ? string.Join("   ·   ", parts) : "Opening…";
+        StatusText.Text = string.Join("   ·   ", parts);
     }
 
     private void UpdateStatusToolTip() =>
@@ -684,7 +1004,7 @@ public sealed partial class MainWindow : Window
     private string DescribeWindowsVideo()
     {
         if (_fileDv == null) return _videoInfo;
-        string ext = Path.GetExtension(_path ?? "").ToLowerInvariant();
+        string ext = MediaPath.Extension(_path);
         bool mp4 = ext is ".mp4" or ".m4v" or ".mov" || _remux != null;
         if (!mp4)
             return $"{_videoInfo}, {_fileDv.BaseLayer} (no Dolby Vision: Windows applies it only to MP4)";
@@ -1197,9 +1517,13 @@ public sealed partial class MainWindow : Window
 
     private void TogglePlay()
     {
+        if (_connecting || _opening) return; // a video is on its way (a stream can take a while): not "open a video"
         if (_item == null) { BrowseForMedia(); return; }
-        if (_player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing) _player.Pause();
-        else _player.Play();
+        // By what was asked last, not Windows' state: while it opens or buffers, this pauses too.
+        _playIntent = !_playIntent;
+        if (_bufferWait) SetBuffering(false); // pausing while it buffers: stay paused (the download goes on)
+        else if (_playIntent) _player.Play();
+        else _player.Pause();
         UpdatePlayButton();
     }
 
@@ -1216,7 +1540,8 @@ public sealed partial class MainWindow : Window
 
     private void UpdatePlayButton()
     {
-        bool playing = _player.PlaybackSession.PlaybackState is MediaPlaybackState.Playing or MediaPlaybackState.Opening or MediaPlaybackState.Buffering;
+        bool playing = _playIntent; // also while it opens or buffers (it goes on by itself)
+        ScreenAwake.Set(playing && _player.Source != null);
         string glyph = playing ? "\uF8AE" : "\uF5B0"; // Segoe Fluent Icons: Pause / Play (filled)
         if (PlayIcon.Glyph != glyph)
         {
@@ -1274,7 +1599,7 @@ public sealed partial class MainWindow : Window
     private async Task<string?> NeighbourVideoAsync(int step)
     {
         string? path = _path;
-        if (path == null) return null;
+        if (path == null || MediaPath.IsUrl(path)) return null; // a streamed video has no folder
         try
         {
             return await Task.Run(() =>
@@ -1316,6 +1641,9 @@ public sealed partial class MainWindow : Window
         }
         PositionText.Text = Fmt(pos);
         DurationText.Text = Fmt(dur);
+        _windowsWaiting = WindowsWaiting();
+        if (_stream != null) { if (++_streamTick % 6 == 0) UpdateStreaming(); } // about 4 times a second
+        else if (!_connecting) ShowLoading(_windowsWaiting); // a file on this computer (or a network drive)
 
         while (_incomingCues.TryDequeue(out var cue)) _cues.Add(cue);
         while (_incomingImages.TryDequeue(out var img)) _images.Add(img);
@@ -1586,13 +1914,14 @@ public sealed partial class MainWindow : Window
     /// <summary>Turns HDR on with playback paused (the display mode change is less of a strain on a still picture).</summary>
     private async Task EnableHdrAsync()
     {
-        bool playing = _player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing;
+        bool playing = _playIntent;
+        _playIntent = false;
         _player.Pause();
         UpdatePlayButton();
         await Task.Delay(300);
         bool ok = await Task.Run(() => HdrDisplay.EnableForWindow(_hwnd));
         await Task.Delay(1500); // let the display settle before the video moves again
-        if (playing) _player.Play();
+        if (playing && !_playIntent) { _playIntent = true; _player.Play(); }
         UpdatePlayButton();
         if (!ok)
             await ShowMessageAsync("Could not turn HDR on", "Windows did not switch this display to HDR. You can turn it on in Settings > System > Display > Use HDR.");
@@ -1634,7 +1963,7 @@ public sealed partial class MainWindow : Window
                 Grid.SetColumnSpan(graph, stacked ? 1 : columns.Length);
                 grid.Children.Add(graph);
                 firstRow = 1;
-                if (!scan.Done) _brightnessRun = Task.Run(() => scan.Run(scanCancel.Token));
+                if (!scan.Done && !scan.Streamed) _brightnessRun = Task.Run(() => scan.Run(scanCancel.Token));
             }
             if (!stacked) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             for (int i = 0; i < columns.Length; i++)
@@ -1676,6 +2005,8 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private async Task<BrightnessScan?> BrightnessScanAsync(string path)
     {
+        // A streamed video's scan runs during playback, from what has been downloaded (StartStreamScan).
+        if (MediaPath.IsUrl(path)) return _streamScanPath == path && _streamScanOpen != null ? await _streamScanOpen : null;
         if (_brightnessPath != path)
         {
             _brightness?.Dispose();
@@ -1726,7 +2057,7 @@ public sealed partial class MainWindow : Window
         IRemuxSource? source = null;
         try
         {
-            string ext = Path.GetExtension(path).ToLowerInvariant();
+            string ext = MediaPath.Extension(path);
             if (ext is ".mkv" or ".mk3d" or ".webm") source = MkvFile.Open(path);
             else if (MkvToMp4Stream.IsMp4(path)) source = Mp4File.Open(path);
             bool hdr10Plus = false;
@@ -1824,6 +2155,20 @@ public sealed partial class MainWindow : Window
     {
         var list = new List<InfoSection>();
         var session = _player.PlaybackSession;
+        if (_stream is { } stream)
+        {
+            var st = new InfoSection("Streaming");
+            st.Add("From", MediaPath.ForLog(stream.Url));
+            if (_remux is { } remux)
+            {
+                var ahead = remux.BufferedUntil(session.Position) - session.Position;
+                st.Add("Downloaded ahead", ahead > TimeSpan.Zero ? MediaInfo.Time(ahead.TotalSeconds) : "nothing yet");
+                st.Add("Download speed", $"{stream.BytesPerSecond * 8 / 1e6:0.0} Mbit/s now");
+                st.Add("Reading ahead", $"up to {MediaInfo.Bytes(stream.AheadBytes)} after the playback position, also while paused (DVPLAYER_STREAM_BUFFER_MB)");
+            }
+            else st.Add("Read by", "Windows, directly (not an MKV or MP4 file DV Player can read)");
+            list.Add(st);
+        }
         var v = new InfoSection("Video");
         v.Add("State", $"{session.PlaybackState}, {MediaInfo.Time(session.Position.TotalSeconds)} of {MediaInfo.Time(session.NaturalDuration.TotalSeconds)}");
         v.Add("Read from", _fel != null ? $"the {_remux?.Container} file, by DV Player (the in-memory MP4 Windows plays has only the audio)"
@@ -2107,6 +2452,7 @@ public sealed partial class MainWindow : Window
             case VirtualKey.F11: ToggleFullscreen(); break;
             case VirtualKey.Escape when _fullscreen: ToggleFullscreen(); break;
             case VirtualKey.O when ctrl: BrowseForMedia(); break;
+            case VirtualKey.U when ctrl: _ = AskForStreamAsync(); break;
             case VirtualKey.I when !editing && !ctrl: _ = ShowInfoAsync(); break;
             case (VirtualKey)219 when !editing: NudgeOffset(-0.1); break; // [
             case (VirtualKey)221 when !editing: NudgeOffset(0.1); break;  // ]
@@ -2130,11 +2476,23 @@ public sealed partial class MainWindow : Window
             e.AcceptedOperation = DataPackageOperation.Copy;
             e.DragUIOverride.Caption = "Open";
         }
+        else if (e.DataView.Contains(StandardDataFormats.WebLink) || e.DataView.Contains(StandardDataFormats.Text))
+        {
+            e.AcceptedOperation = DataPackageOperation.Link;
+            e.DragUIOverride.Caption = "Stream";
+        }
     }
 
     private async void OnDrop(object sender, DragEventArgs e)
     {
-        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            // A link dragged from a browser: stream it.
+            string? link = e.DataView.Contains(StandardDataFormats.WebLink) ? (await e.DataView.GetWebLinkAsync()).AbsoluteUri
+                         : e.DataView.Contains(StandardDataFormats.Text) ? (await e.DataView.GetTextAsync()).Trim() : null;
+            if (MediaPath.IsUrl(link) && Uri.IsWellFormedUriString(link, UriKind.Absolute)) OpenMedia(link!);
+            return;
+        }
         var deferral = e.GetDeferral();
         try
         {

@@ -298,7 +298,8 @@ internal sealed class FelSession : IDisposable
                 cluster++;
             }
         }
-        catch (Exception ex) when (!_stop)
+        catch (Exception) when (_stop) { } // stopping (a streamed file's read was aborted)
+        catch (Exception ex)
         {
             AppLog.Write($"fel reader failed: {ex}");
             Failed?.Invoke($"decoding stopped: {ex.Message}");
@@ -587,7 +588,8 @@ internal sealed class FelSession : IDisposable
                 Draw();
             }
         }
-        catch (Exception ex) when (!_stop)
+        catch (Exception) when (_stop) { }
+        catch (Exception ex)
         {
             AppLog.Write($"fel renderer failed: {ex}");
             Failed?.Invoke($"rendering stopped: {ex.Message}");
@@ -848,6 +850,7 @@ internal sealed class FelSession : IDisposable
         var watch = Stopwatch.StartNew();
         _stop = true;
         _wake.Set();
+        _source.Bytes.Abort(); // a streamed file: the reader may be waiting for the network
         bool stopped = (_reader?.Join(3000) ?? true) & (_renderer?.Join(3000) ?? true);
         AppLog.Write($"fel: threads {(stopped ? "stopped" : "DID NOT STOP")} in {watch.ElapsedMilliseconds} ms");
         if (!stopped) return; // leave the resources to the threads rather than pull them away
